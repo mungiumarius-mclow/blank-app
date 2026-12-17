@@ -72,6 +72,10 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
     private val _didGroups = MutableStateFlow<List<PSAGroupScanner.GroupScanResult>>(emptyList())
     val didGroups: StateFlow<List<PSAGroupScanner.GroupScanResult>> = _didGroups.asStateFlow()
 
+    // ── Communication probe report (null = not run) ──
+    private val _probeReport = MutableStateFlow<String?>(null)
+    val probeReport: StateFlow<String?> = _probeReport.asStateFlow()
+
     // ── Logs ──
     private val _logMessages = MutableStateFlow<List<String>>(emptyList())
     val logMessages: StateFlow<List<String>> = _logMessages.asStateFlow()
@@ -184,6 +188,7 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
         _dtcList.value = null
         _ecuIdentification.value = ECUIdentifier.ECUIdentification()
         _didGroups.value = emptyList()
+        _probeReport.value = null
     }
 
     // ═══════════════════════════════════════════════════════
@@ -281,6 +286,11 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
 
     fun scanDIDGroups() = launchOp("Eroare scanare grupuri") {
         _didGroups.value = diagnosticService.scanDIDGroups(selectedEcuCode())
+    }
+
+    fun runCommunicationProbe() = launchOp("Eroare test comunicare") {
+        stopLiveData()
+        _probeReport.value = diagnosticService.runCommunicationProbe()
     }
 
     // ═══════════════════════════════════════════════════════

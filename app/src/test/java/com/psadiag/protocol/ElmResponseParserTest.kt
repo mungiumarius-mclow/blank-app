@@ -96,3 +96,51 @@ class ElmResponseParserTest {
         assertEquals(hex("62 F0 80 58 59 5A 57 56"), msgs.first { it.source == "7E9" }.payload)
     }
 }
+
+/**
+ * Frames taken from other open-source PSA projects, re-spaced to the ATH1/ATS1 layout
+ * this app uses (the originals were logged with ATS0).
+ */
+class RealCaptureTest {
+
+    private fun hex(s: String) = s.trim().split(" ").map { it.toInt(16) }
+
+    @Test
+    fun absEcu_negativeResponse_requestOutOfRange() {
+        // coraxx/EvBatteryInspector log: ATSH6AD, 22F190 -> "68D037F2231"
+        val msg = ElmResponseParser.firstMessage("68D 03 7F 22 31", "68D")!!
+        assertTrue(msg.isNegative)
+        assertEquals(0x31, msg.payload[2])
+    }
+
+    @Test
+    fun multiFrame_19bytes_threeFrames() {
+        // Same log, 22D442 -> total length 0x013, payload 62 D4 42 + 16 x 2D
+        val response = """
+            694 10 13 62 D4 42 2D 2D 2D
+            694 21 2D 2D 2D 2D 2D 2D 2D
+            694 22 2D 2D 2D 2D 2D 2D AA
+        """.trimIndent()
+        val msg = ElmResponseParser.firstMessage(response, "694")!!
+        assertTrue(msg.complete)
+        assertEquals(19, msg.payload.size)
+        assertEquals(hex("62 D4 42"), msg.payload.take(3))
+        assertTrue(msg.payload.drop(3).all { it == 0x2D })
+    }
+
+    @Test
+    fun kwpPositiveResponse_readLocalIdentifier() {
+        // lanceur-308 (EDC16C34): 21 10 -> 61 10 00 02 25 B1 (odometer 140721 km)
+        val msg = ElmResponseParser.firstMessage("688 06 61 10 00 02 25 B1 00", "688")!!
+        assertEquals(hex("61 10 00 02 25 B1"), msg.payload)
+        assertEquals(140721, msg.payload.drop(2).fold(0) { acc, b -> acc * 256 + b })
+    }
+
+    @Test
+    fun psaUdsFaultList_190209_layout() {
+        // PSA-RE UDS.yml: each DTC is 2 bytes code + failure type byte + status byte
+        val dtcs = DTCManager.parseDTCRecords(hex("59 02 09 00 01 13 09"))
+        assertEquals("P0001", dtcs.single().code)
+        assertEquals(0x13, dtcs.single().failureType)
+    }
+}

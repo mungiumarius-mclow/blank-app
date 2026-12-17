@@ -498,6 +498,110 @@ class ELM327Manager(private val context: Context) {
     }
 
     // ═══════════════════════════════════════════════════════
+    // COMMUNICATION PROBE
+    // ═══════════════════════════════════════════════════════
+
+    /**
+     * Find out, on the real car, which addressing and which protocol each ECU answers to.
+     *
+     * Other open-source PSA tools (arduino-psa-diag, PSA-RE) talk to the ECUs on
+     * PSA-specific physical IDs (engine 6A8/688, gearbox 6A9/689, BSI 752/652) and list
+     * 7DF / 7E0-7E8 as emissions OBD only; some engine ECUs speak KWP2000 (81, 21xx)
+     * rather than UDS (1003, 22xxxx). This sends a handful of harmless session-open and
+     * identification requests each way and reports what came back.
+     *
+     * This is the ONLY place that sends a physical ATSH: it is a user-triggered test, and
+     * the broadcast setup is restored afterwards. Nothing is written to any ECU.
+     */
+    suspend fun runCommunicationProbe(): String = commandMutex.withLock {
+        val previous = currentECU
+        val report = StringBuilder()
+        report.appendLine("PSADiag — test comunicare")
+        report.appendLine("Adaptor: $elmVersion")
+        report.appendLine()
+
+        val requests = listOf(
+            "1003" to "UDS sesiune extinsa",
+            "22F080" to "UDS identificare",
+            "22F0FE" to "UDS identificare furnizor",
+            "3E00" to "UDS tester present",
+            "81" to "KWP start comunicare",
+            "21FE" to "KWP identificare furnizor",
+            "2180" to "KWP identificare",
+            "10C0" to "KWP sesiune",
+            "3E" to "KWP tester present"
+        )
+
+        // 1) What the app uses today: broadcast 7DF, answers filtered per ECU
+        val targets = mutableListOf<Triple<String, String?, String>>()
+        for (ecu in PSAProtocol.ECU.ALL) {
+            targets.add(Triple("Broadcast 7DF, raspuns ${ecu.rxAddress} (${ecu.code})", null, ecu.rxAddress))
+        }
+        // 2) PSA physical addressing, as used by other projects
+        targets.add(Triple("Fizic 6A8 → 688 (motor)", "6A8", "688"))
+        targets.add(Triple("Fizic 6A9 → 689 (cutie)", "6A9", "689"))
+        targets.add(Triple("Fizic 752 → 652 (BSI)", "752", "652"))
+
+        val summary = mutableListOf<String>()
+        var silenceDone = false
+        for ((label, physicalTx, rx) in targets) {
+            if (socket == null) break
+            if (physicalTx != null && !silenceDone) {
+                // Some ECUs ignore diagnostic requests right after OBD traffic on 7DF
+                delay(4000)
+                silenceDone = true
+            }
+            sendRawDirect(if (physicalTx != null) "ATSH$physicalTx" else PSAProtocol.AT.SET_HEADER_BROADCAST)
+            sendRawDirect(PSAProtocol.AT.setReceiveAddress(rx))
+            if (physicalTx != null) {
+                sendRawDirect(PSAProtocol.AT.setFlowControlHeader(physicalTx))
+                sendRawDirect(PSAProtocol.AT.FC_DATA)
+                sendRawDirect(PSAProtocol.AT.FC_MODE_USER)
+            }
+
+            report.appendLine("== $label")
+            val positive = mutableListOf<String>()
+            for ((request, what) in requests) {
+                val response = sendRawDirect(request)
+                val msg = ElmResponseParser.firstMessage(response, rx)
+                val sid = request.take(2).toInt(16)
+                val verdict = when {
+                    msg == null -> "fara raspuns"
+                    msg.isNegative -> "refuzat (NRC %02X)".format(msg.payload.getOrElse(2) { 0 })
+                    msg.payload[0] == sid + 0x40 -> {
+                        positive.add(request)
+                        "OK"
+                    }
+                    else -> "raspuns neasteptat"
+                }
+                report.appendLine("  $request ($what): $verdict")
+                report.appendLine("      ${response.replace("\n", " | ")}")
+            }
+            // Leave the ECU as we found it
+            if ("81" in positive) sendRawDirect("82")
+            if ("1003" in positive) sendRawDirect("1001")
+            summary.add("$label: " + if (positive.isEmpty()) "NIMIC" else positive.joinToString(", "))
+            report.appendLine()
+        }
+
+        report.appendLine("== REZUMAT (cereri cu raspuns pozitiv)")
+        summary.forEach { report.appendLine(it) }
+
+        // Back to the clone-safe broadcast setup
+        currentRxFilter = ""
+        currentFCHeader = ""
+        if (socket != null) {
+            val restore = previous ?: detectedECUs.firstOrNull()
+            if (restore != null) {
+                applyEcuFilter(restore.txAddress, restore.rxAddress)
+            } else {
+                sendRawDirect(PSAProtocol.AT.SET_HEADER_BROADCAST)
+            }
+        }
+        report.toString()
+    }
+
+    // ═══════════════════════════════════════════════════════
     // LEVEL 2: sendCommand() — Intercepts ATSH
     // ═══════════════════════════════════════════════════════
 

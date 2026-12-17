@@ -1,6 +1,9 @@
 package com.psadiag.ui.screens
 
+import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -9,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.psadiag.ui.viewmodel.DiagViewModel
@@ -26,6 +30,8 @@ fun ECUInfoScreen(
     val logMessages by viewModel.logMessages.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val errorMessage by viewModel.errorMessage.collectAsState()
+    val probeReport by viewModel.probeReport.collectAsState()
+    val context = LocalContext.current
 
     var showLogs by remember { mutableStateOf(false) }
     val activeGroups = remember(didGroups) { didGroups.filter { it.isActive } }
@@ -147,6 +153,43 @@ fun ECUInfoScreen(
                 }
             }
 
+            // Communication probe
+            item {
+                OutlinedButton(
+                    onClick = { viewModel.runCommunicationProbe() },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isLoading
+                ) {
+                    Icon(Icons.Default.NetworkCheck, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Test comunicare (~30 s)")
+                }
+            }
+            probeReport?.let { report ->
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Button(onClick = { shareText(context, report) }) {
+                                Icon(Icons.Default.Share, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Trimite raportul")
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            SelectionContainer {
+                                Text(
+                                    text = report,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // DID Groups results
             if (didGroups.isNotEmpty()) {
                 item {
@@ -202,8 +245,13 @@ fun ECUInfoScreen(
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        TextButton(onClick = { viewModel.clearLogs() }) {
-                            Text("Sterge")
+                        Row {
+                            TextButton(onClick = { shareText(context, logMessages.joinToString("\n")) }) {
+                                Text("Trimite")
+                            }
+                            TextButton(onClick = { viewModel.clearLogs() }) {
+                                Text("Sterge")
+                            }
                         }
                     }
                 }
@@ -244,4 +292,13 @@ private fun InfoRow(label: String, value: String) {
             fontWeight = FontWeight.Medium
         )
     }
+}
+
+private fun shareText(context: Context, text: String) {
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_SUBJECT, "PSADiag")
+        putExtra(Intent.EXTRA_TEXT, text)
+    }
+    context.startActivity(Intent.createChooser(intent, "Trimite"))
 }

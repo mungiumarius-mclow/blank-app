@@ -213,6 +213,22 @@ class DiagnosticService(private val elm: ELM327Manager) {
     }
 
     // ═══════════════════════════════════════════════════════
+    // COMMUNICATION PROBE
+    // ═══════════════════════════════════════════════════════
+
+    /**
+     * Test every addressing / protocol combination on the car and return a text report.
+     */
+    suspend fun runCommunicationProbe(): String {
+        try {
+            return elm.runCommunicationProbe()
+        } finally {
+            // Sessions were opened and closed behind our back
+            sessionRx = null
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════
     // HELPERS
     // ═══════════════════════════════════════════════════════
 
