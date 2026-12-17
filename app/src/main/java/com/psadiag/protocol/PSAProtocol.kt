@@ -72,33 +72,34 @@ object PSAProtocol {
         val ALL_GROUPS = (0..0xF).map { 0xD0 + it }
     }
 
-    // ── Key DIDs ──
+    // ── Key DIDs (see PSARealDIDs for decoding and provenance) ──
     object DIDs {
-        // Motor (Group 4 - D4xx)
-        const val ENGINE_RPM = "D41F"
-        const val COOLANT_TEMP = "D460"
-        const val BOOST_PRESSURE = "D421"
-        const val ENGINE_LOAD = "D415"
-        const val INTAKE_AIR_TEMP = "D468"
-        const val OIL_TEMP = "D462"
-        const val THROTTLE_POSITION = "D440"
-        const val VEHICLE_SPEED = "D404"
-        const val BATTERY_VOLTAGE_ENGINE = "D464"
-        const val FUEL_RAIL_PRESSURE = "D423"
-        const val INJECTOR_CORRECTION = "D482"
+        // Motor
+        const val ENGINE_RPM = "D400"
+        const val VEHICLE_SPEED = "D402"
+        const val COOLANT_TEMP = "D415"
+        const val FUEL_RAIL_PRESSURE = "D446"
+        const val ACCELERATOR_PEDAL = "D466"
+        const val OIL_TEMP = "D47D"
+        const val BOOST_PRESSURE = "D47E"
+        const val INTAKE_AIR_TEMP = "D47F"
+        const val ENGINE_TORQUE = "D4D2"
+        const val BATTERY_VOLTAGE = "D78A"
 
-        // DPF/FAP (Group 5 - D5xx)
-        const val DPF_SOOT_LOADING = "D546"
-        const val DPF_TEMP_INLET = "D547"
-        const val DPF_TEMP_OUTLET = "D548"
-        const val DPF_DIFFERENTIAL_PRESSURE = "D549"
-        const val DPF_REGEN_COUNT = "D54A"
-        const val DPF_KM_SINCE_REGEN = "D54B"
-        const val DPF_REGEN_STATUS = "D54C"
+        // Injector flow corrections, cylinders 1-4
+        val INJECTOR_CORRECTIONS = listOf("D546", "D547", "D548", "D549")
 
-        // Baterie/Aditiv (Group 7 - D7xx)
-        const val EOLYS_LEVEL = "D711"
-        const val BATTERY_VOLTAGE = "D714"
+        // DPF/FAP
+        const val DPF_KM_SINCE_REGEN = "D519"
+        const val DPF_DIFFERENTIAL_PRESSURE = "D520"
+        const val DPF_REGEN_STATUS = "D521"
+        const val DPF_AVG_KM_BETWEEN_REGENS = "D525"
+        const val DPF_SOOT_MASS = "D526"
+        const val EXHAUST_TEMP_UPSTREAM = "D52E"
+        const val DPF_ASH_CLOGGING = "D52F"
+        const val DPF_SOOT_LOADING = "D54A"
+        const val EXHAUST_TEMP_DOWNSTREAM = "D555"
+        const val ADDITIVE_QUANTITY = "D56C"
 
         // ECU Identification
         const val ECU_PART_NUMBER = "F080"

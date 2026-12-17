@@ -25,7 +25,7 @@ class PSAGroupDIDReader(private val elm: ELM327Manager) {
 
     /**
      * Read the raw data bytes of a DID (without the 62 + DID echo).
-     * Returns Rejected / NoResponse through [onFailure] semantics of [DidResult].
+     * Exactly one side of the pair is non-null: the bytes, or why there are none.
      */
     private suspend fun readRaw(did: String): Pair<List<Int>?, DidResult?> {
         val didInt = did.toIntOrNull(16) ?: return null to DidResult.NoResponse
@@ -55,6 +55,8 @@ class PSAGroupDIDReader(private val elm: ELM327Manager) {
 
         val definition = PSARealDIDs.findDID(did)
         val value = definition?.decode?.invoke(dataBytes) ?: 0.0
+        // Fewer data bytes than the definition needs: not a usable value
+        if (value.isNaN()) return DidResult.NoResponse
         val name = definition?.name ?: "DID $did"
         val unit = definition?.unit ?: ""
 
@@ -70,20 +72,10 @@ class PSAGroupDIDReader(private val elm: ELM327Manager) {
         )
     }
 
-    /**
-     * Read injector corrections for all 4 cylinders (DID D482, multi-frame answer).
-     * Returns null together with the failure if the ECU did not deliver them.
-     */
-    suspend fun readInjectorCorrections(): Pair<List<Double>?, DidResult?> {
-        val (dataBytes, failure) = readRaw(PSAProtocol.DIDs.INJECTOR_CORRECTION)
-        if (dataBytes == null) return null to (failure ?: DidResult.NoResponse)
-        return PSARealDIDs.decodeInjectorCorrections(dataBytes) to null
-    }
-
     private fun formatValue(value: Double, unit: String): String {
         return when (unit) {
             "rpm", "km", "" -> "%.0f %s".format(value, unit).trim()
-            "V", "mm³" -> "%.2f %s".format(value, unit)
+            "V", "bar" -> "%.2f %s".format(value, unit)
             else -> "%.1f %s".format(value, unit)
         }
     }

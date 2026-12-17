@@ -470,7 +470,7 @@ class ELM327Manager(private val context: Context) {
     // ═══════════════════════════════════════════════════════
 
     /**
-     * Send one UDS request (hex, e.g. "22D41F") to the selected ECU and classify the answer.
+     * Send one UDS request (hex, e.g. "22D400") to the selected ECU and classify the answer.
      * "Response pending" frames are skipped, ISO-TP lengths are honoured, and only
      * answers coming from the selected ECU are accepted.
      */

@@ -45,10 +45,4 @@ class DTCParsingTest {
     fun truncatedTrailingRecord_isDropped() {
         assertEquals(1, DTCManager.parseDTCRecords(hex("59 02 FF 04 20 00 09 24 63")).size)
     }
-
-    @Test
-    fun injectorCorrections_areSignedPerCylinder() {
-        val c = PSARealDIDs.decodeInjectorCorrections(hex("00 64 FF 9C 00 32 FF CE"))
-        assertEquals(listOf(1.0, -1.0, 0.5, -0.5), c)
-    }
 }

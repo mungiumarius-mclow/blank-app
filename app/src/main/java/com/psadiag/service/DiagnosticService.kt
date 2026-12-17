@@ -53,8 +53,8 @@ class DiagnosticService(private val elm: ELM327Manager) {
         val coolantTemp: Double? = null,
         val oilTemp: Double? = null,
         val boostPressure: Double? = null,
-        val throttlePosition: Double? = null,
-        val engineLoad: Double? = null,
+        val acceleratorPedal: Double? = null,
+        val engineTorque: Double? = null,
         val vehicleSpeed: Double? = null,
         val intakeAirTemp: Double? = null,
         val batteryVoltage: Double? = null,
@@ -62,27 +62,33 @@ class DiagnosticService(private val elm: ELM327Manager) {
     ) {
         val hasAnyValue: Boolean
             get() = listOf(
-                rpm, coolantTemp, oilTemp, boostPressure, throttlePosition,
-                engineLoad, vehicleSpeed, intakeAirTemp, batteryVoltage, fuelRailPressure
+                rpm, coolantTemp, oilTemp, boostPressure, acceleratorPedal,
+                engineTorque, vehicleSpeed, intakeAirTemp, batteryVoltage, fuelRailPressure
             ).any { it != null }
     }
 
     data class DPFData(
-        val sootLoading: Double? = null,
-        val tempInlet: Double? = null,
-        val tempOutlet: Double? = null,
-        val differentialPressure: Double? = null,
-        val regenCount: Int? = null,
+        val sootLoading: Double? = null,          // g/l
+        val sootMass: Double? = null,             // g
+        val ashClogging: Double? = null,          // %
+        val tempUpstream: Double? = null,         // °C, exhaust gas before the catalyst
+        val tempDownstream: Double? = null,       // °C, exhaust gas after the catalyst
+        val differentialPressure: Double? = null, // mbar
         val kmSinceRegen: Double? = null,
+        val avgKmBetweenRegens: Double? = null,
+        val additiveQuantity: Double? = null,     // mL
         val regenStatus: String? = null
     ) {
         val hasAnyValue: Boolean
-            get() = sootLoading != null || tempInlet != null || tempOutlet != null ||
-                differentialPressure != null || regenCount != null || kmSinceRegen != null || regenStatus != null
+            get() = listOf(
+                sootLoading, sootMass, ashClogging, tempUpstream, tempDownstream,
+                differentialPressure, kmSinceRegen, avgKmBetweenRegens, additiveQuantity
+            ).any { it != null } || regenStatus != null
     }
 
     data class InjectorData(
-        val corrections: List<Double> = emptyList()  // 4 values, one per cylinder
+        // One flow-correction coefficient per cylinder; null = not delivered for that cylinder
+        val corrections: List<Double?> = emptyList()
     )
 
     /** Forget everything learned about the previous connection. */
@@ -107,11 +113,11 @@ class DiagnosticService(private val elm: ELM327Manager) {
             coolantTemp = readDIDValue(PSAProtocol.DIDs.COOLANT_TEMP),
             oilTemp = readDIDValue(PSAProtocol.DIDs.OIL_TEMP),
             boostPressure = readDIDValue(PSAProtocol.DIDs.BOOST_PRESSURE),
-            throttlePosition = readDIDValue(PSAProtocol.DIDs.THROTTLE_POSITION),
-            engineLoad = readDIDValue(PSAProtocol.DIDs.ENGINE_LOAD),
+            acceleratorPedal = readDIDValue(PSAProtocol.DIDs.ACCELERATOR_PEDAL),
+            engineTorque = readDIDValue(PSAProtocol.DIDs.ENGINE_TORQUE),
             vehicleSpeed = readDIDValue(PSAProtocol.DIDs.VEHICLE_SPEED),
             intakeAirTemp = readDIDValue(PSAProtocol.DIDs.INTAKE_AIR_TEMP),
-            batteryVoltage = readDIDValue(PSAProtocol.DIDs.BATTERY_VOLTAGE_ENGINE),
+            batteryVoltage = readDIDValue(PSAProtocol.DIDs.BATTERY_VOLTAGE),
             fuelRailPressure = readDIDValue(PSAProtocol.DIDs.FUEL_RAIL_PRESSURE)
         )
     }
@@ -127,11 +133,14 @@ class DiagnosticService(private val elm: ELM327Manager) {
         prepare("ECM")
         val data = DPFData(
             sootLoading = readDIDValue(PSAProtocol.DIDs.DPF_SOOT_LOADING),
-            tempInlet = readDIDValue(PSAProtocol.DIDs.DPF_TEMP_INLET),
-            tempOutlet = readDIDValue(PSAProtocol.DIDs.DPF_TEMP_OUTLET),
+            sootMass = readDIDValue(PSAProtocol.DIDs.DPF_SOOT_MASS),
+            ashClogging = readDIDValue(PSAProtocol.DIDs.DPF_ASH_CLOGGING),
+            tempUpstream = readDIDValue(PSAProtocol.DIDs.EXHAUST_TEMP_UPSTREAM),
+            tempDownstream = readDIDValue(PSAProtocol.DIDs.EXHAUST_TEMP_DOWNSTREAM),
             differentialPressure = readDIDValue(PSAProtocol.DIDs.DPF_DIFFERENTIAL_PRESSURE),
-            regenCount = readDIDValue(PSAProtocol.DIDs.DPF_REGEN_COUNT)?.toInt(),
             kmSinceRegen = readDIDValue(PSAProtocol.DIDs.DPF_KM_SINCE_REGEN),
+            avgKmBetweenRegens = readDIDValue(PSAProtocol.DIDs.DPF_AVG_KM_BETWEEN_REGENS),
+            additiveQuantity = readDIDValue(PSAProtocol.DIDs.ADDITIVE_QUANTITY),
             regenStatus = readDIDValue(PSAProtocol.DIDs.DPF_REGEN_STATUS)?.let {
                 PSARealDIDs.getDPFRegenStatus(it.toInt())
             }
@@ -147,19 +156,13 @@ class DiagnosticService(private val elm: ELM327Manager) {
     // ═══════════════════════════════════════════════════════
 
     /**
-     * Read injector correction data (DID D482).
+     * Read the injector flow corrections, one DID per cylinder (D546-D549).
      */
     suspend fun readInjectorData(): InjectorData {
         prepare("ECM")
-        val (corrections, failure) = didReader.readInjectorCorrections()
-        if (corrections == null) {
-            throw DiagnosticException(
-                when (failure) {
-                    is DidResult.Rejected ->
-                        "ECU-ul a refuzat DID ${PSAProtocol.DIDs.INJECTOR_CORRECTION} (NRC 0x%02X)".format(failure.nrc)
-                    else -> "ECU-ul nu raspunde la DID ${PSAProtocol.DIDs.INJECTOR_CORRECTION}"
-                }
-            )
+        val corrections = PSAProtocol.DIDs.INJECTOR_CORRECTIONS.map { readDIDValue(it) }
+        if (corrections.all { it == null }) {
+            throw DiagnosticException("ECU-ul motor nu a livrat corectiile injectoarelor")
         }
         return InjectorData(corrections = corrections)
     }

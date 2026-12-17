@@ -134,23 +134,23 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Presiune Turbo",
-                        value = engineData.boostPressure.fmt("%.1f"),
-                        unit = "kPa",
+                        value = engineData.boostPressure.fmt("%.2f"),
+                        unit = "bar",
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
                 item {
                     GaugeCard(
-                        label = "Sarcina Motor",
-                        value = engineData.engineLoad.fmt("%.1f"),
-                        unit = "%",
+                        label = "Cuplu Motor",
+                        value = engineData.engineTorque.fmt("%.0f"),
+                        unit = "N·m",
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
                 item {
                     GaugeCard(
                         label = "Acceleratie",
-                        value = engineData.throttlePosition.fmt("%.1f"),
+                        value = engineData.acceleratorPedal.fmt("%.1f"),
                         unit = "%",
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -178,7 +178,7 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Pres. Rampa",
-                        value = engineData.fuelRailPressure.fmt("%.1f"),
+                        value = engineData.fuelRailPressure.fmt("%.0f"),
                         unit = "bar",
                         color = MaterialTheme.colorScheme.primary
                     )

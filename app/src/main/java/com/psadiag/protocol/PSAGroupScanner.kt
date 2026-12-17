@@ -50,9 +50,9 @@ class PSAGroupScanner(private val elm: ELM327Manager) {
 
     private fun getGroupDescription(groupIndex: Int): String {
         return when (groupIndex) {
-            0x4 -> "Motor (RPM, Temp, Turbo)"
-            0x5 -> "DPF/FAP (Funingine, Temp, Regen)"
-            0x7 -> "Baterie/Aditiv (Eolys, Tensiune)"
+            0x4 -> "Motor (RPM, Temp, Turbo, Rampa)"
+            0x5 -> "DPF/FAP, Injectoare, Aditiv"
+            0x7 -> "Electric (Baterie, Alternator)"
             else -> "Grup D%X".format(groupIndex)
         }
     }

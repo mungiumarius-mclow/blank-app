@@ -23,7 +23,6 @@ fun DPFScreen(
     val dpfData by viewModel.dpfData.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val errorMessage by viewModel.errorMessage.collectAsState()
-    val soot = dpfData.sootLoading ?: 0.0
 
     LaunchedEffect(Unit) {
         viewModel.readDPFData()
@@ -82,11 +81,7 @@ fun DPFScreen(
                         dpfData.sootLoading.fmt("%.2f"),
                         fontSize = 48.sp,
                         fontWeight = FontWeight.Bold,
-                        color = when {
-                            soot > 35 -> MaterialTheme.colorScheme.error
-                            soot > 25 -> MaterialTheme.colorScheme.tertiary
-                            else -> MaterialTheme.colorScheme.secondary
-                        }
+                        color = MaterialTheme.colorScheme.primary
                     )
                     Text(
                         "g/l",
@@ -94,22 +89,10 @@ fun DPFScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = (soot / 45.0).toFloat().coerceIn(0f, 1f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp),
-                        color = when {
-                            soot > 35 -> MaterialTheme.colorScheme.error
-                            soot > 25 -> MaterialTheme.colorScheme.tertiary
-                            else -> MaterialTheme.colorScheme.secondary
-                        }
-                    )
                     Text(
-                        "Limita regenerare: ~35 g/l",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 4.dp)
+                        "Masa funingine: ${dpfData.sootMass.fmt("%.1f g")}  •  Cenusa: ${dpfData.ashClogging.fmt("%.1f %%")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -121,14 +104,14 @@ fun DPFScreen(
             ) {
                 DPFValueCard(
                     modifier = Modifier.weight(1f),
-                    label = "Temp. Intrare",
-                    value = dpfData.tempInlet.fmt("%.1f"),
+                    label = "Gaze amonte cat.",
+                    value = dpfData.tempUpstream.fmt("%.0f"),
                     unit = "°C"
                 )
                 DPFValueCard(
                     modifier = Modifier.weight(1f),
-                    label = "Temp. Iesire",
-                    value = dpfData.tempOutlet.fmt("%.1f"),
+                    label = "Gaze aval cat.",
+                    value = dpfData.tempDownstream.fmt("%.0f"),
                     unit = "°C"
                 )
             }
@@ -137,8 +120,8 @@ fun DPFScreen(
             DPFValueCard(
                 modifier = Modifier.fillMaxWidth(),
                 label = "Presiune Diferentiala",
-                value = dpfData.differentialPressure.fmt("%.2f"),
-                unit = "kPa"
+                value = dpfData.differentialPressure.fmt("%.0f"),
+                unit = "mbar"
             )
 
             // Regeneration info
@@ -157,9 +140,10 @@ fun DPFScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Spacer(Modifier.height(8.dp))
-                    DPFInfoRow("Numar total regenerari", dpfData.regenCount?.toString() ?: NO_VALUE)
-                    DPFInfoRow("Km de la ultima regenerare", dpfData.kmSinceRegen.fmt("%.0f km"))
+                                        DPFInfoRow("Km de la ultima regenerare", dpfData.kmSinceRegen.fmt("%.0f km"))
+                    DPFInfoRow("Medie km intre ultimele 10 regenerari", dpfData.avgKmBetweenRegens.fmt("%.0f km"))
                     DPFInfoRow("Status regenerare", dpfData.regenStatus ?: NO_VALUE)
+                    DPFInfoRow("Aditiv in rezervor", dpfData.additiveQuantity.fmt("%.0f mL"))
                 }
             }
         }

@@ -13,7 +13,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.psadiag.ui.viewmodel.DiagViewModel
-import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -62,7 +61,7 @@ fun InjectorScreen(
             errorMessage?.let { ErrorCard(it) }
 
             Text(
-                "DID D482 — InjectorCorrection",
+                "DID D546–D549 — corectie debit injector",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -100,9 +99,9 @@ fun InjectorScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Corectiile normale sunt intre -2.00 si +2.00 mm³.\n" +
-                                    "Valori mai mari indica uzura injectoarelor.\n" +
-                                    "Diferente mari intre cilindri pot cauza vibratie la ralanti.",
+                            "Valoarea este un coeficient de corectie a debitului (fara unitate), asa cum il " +
+                                    "raporteaza calculatorul. Comparati cilindrii intre ei: un cilindru care se " +
+                                    "abate clar de la ceilalti merita verificat.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -116,14 +115,9 @@ fun InjectorScreen(
 @Composable
 private fun InjectorCard(
     cylinderNumber: Int,
-    correction: Double
+    correction: Double?
 ) {
-    val absCorrection = abs(correction)
-    val color = when {
-        absCorrection > 3.0 -> MaterialTheme.colorScheme.error
-        absCorrection > 2.0 -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.secondary
-    }
+    val color = MaterialTheme.colorScheme.primary
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -135,54 +129,30 @@ private fun InjectorCard(
                 .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Cylinder number
             Surface(
                 shape = MaterialTheme.shapes.medium,
                 color = color.copy(alpha = 0.15f),
                 modifier = Modifier.size(48.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Text(
-                        "#$cylinderNumber",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 18.sp,
-                        color = color
-                    )
+                    Text("#$cylinderNumber", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = color)
                 }
             }
 
             Spacer(Modifier.width(16.dp))
 
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    "Cilindru $cylinderNumber",
-                    style = MaterialTheme.typography.titleSmall
-                )
-                Text(
-                    when {
-                        absCorrection > 3.0 -> "Corectie excesiva — verificati injectorul"
-                        absCorrection > 2.0 -> "Corectie ridicata"
-                        else -> "Normal"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = color
-                )
-            }
+            Text(
+                "Cilindru $cylinderNumber",
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f)
+            )
 
-            // Value
-            Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    "%+.2f".format(correction),
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = color
-                )
-                Text(
-                    "mm³",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            Text(
+                correction.fmt("%.4f"),
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                color = color
+            )
         }
     }
 }

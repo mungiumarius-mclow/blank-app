@@ -124,7 +124,7 @@ fun DashboardScreen(
                 item {
                     MenuCard(
                         title = "Date Live Motor",
-                        subtitle = "RPM, Temperatura, Turbo, Viteza",
+                        subtitle = "RPM, Temperaturi, Turbo, Rampa, Cuplu",
                         icon = Icons.Default.Speed,
                         onClick = onNavigateToLiveData
                     )
@@ -140,7 +140,7 @@ fun DashboardScreen(
                 item {
                     MenuCard(
                         title = "Filtru Particule (DPF/FAP)",
-                        subtitle = "Funingine, temperatura, regenerari",
+                        subtitle = "Funingine, cenusa, regenerari, aditiv",
                         icon = Icons.Default.FilterAlt,
                         onClick = onNavigateToDPF
                     )

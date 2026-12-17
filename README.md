@@ -10,7 +10,8 @@ Android diagnostic application for PSA Group vehicles (Peugeot, Citroën, DS, Op
 - DTC (Diagnostic Trouble Code) reading and clearing
 - DPF (Diesel Particulate Filter) monitoring
 - Injector data monitoring
-- PSA DID group scanning (D4xx motor, D5xx DPF, D7xx battery)
+- PSA DID group scanning; DID catalog taken from the PSA-RE EDC17C60 definitions (not yet confirmed on the test car)
+- On-car communication probe (addressing and protocol report)
 
 ## Building
 
