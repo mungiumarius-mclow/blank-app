@@ -6,9 +6,12 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
+import com.psadiag.protocol.ElmResponseParser
 import com.psadiag.protocol.PSAProtocol
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,18 +28,26 @@ import java.util.UUID
  * Any ATSH with a physical address (7E0, 7E1, 765...) returns NO DATA.
  * Only ATSH7DF (broadcast) works.
  *
- * Solution: Intercept ALL ATSH commands at 3 levels and convert to:
+ * Solution: every ECU selection (and any ATSH with a physical address, wherever it
+ * comes from) is converted to:
  *   ATCRA{rxAddr}   - filter responses from target ECU only
  *   ATFCSH{txAddr}  - flow control header = physical address
  *   ATSH7DF         - transmit on broadcast (the only one that works on clones)
+ *
+ * Rules that must keep holding:
+ *   - ATZ only once, right after the Bluetooth connection, never on an active CAN bus.
+ *   - ATH1 / ATS1 stay on: response parsing depends on them.
  */
 class ELM327Manager(private val context: Context) {
 
     companion object {
         private const val TAG = "ELM327Manager"
         private val SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-        private const val READ_TIMEOUT_MS = 2000L
+        private const val READ_TIMEOUT_MS = 2500L
+        private const val SLOW_TIMEOUT_MS = 6000L       // ATZ, first bus access
         private const val PROMPT_CHAR = '>'
+        private const val NOT_CONNECTED = "ERROR: Not connected"
+        private const val MAX_SILENT_TIMEOUTS = 4
     }
 
     // ── Connection state ──
@@ -53,18 +64,35 @@ class ELM327Manager(private val context: Context) {
         var calibration: String = ""
     )
 
+    /** Result of one UDS request to the currently selected ECU. */
+    sealed class UdsReply {
+        /** [data] starts with the positive response SID (request SID + 0x40). */
+        data class Positive(val data: List<Int>, val complete: Boolean) : UdsReply()
+        data class Negative(val nrc: Int) : UdsReply()
+        object NoResponse : UdsReply()
+    }
+
     // ── State ──
+    @Volatile
     var connectionState: ConnectionState = ConnectionState.DISCONNECTED
         private set
+    @Volatile
     var connectedDeviceName: String = ""
         private set
+    @Volatile
     var elmVersion: String = ""
         private set
+    @Volatile
     var detectedECUs: List<ECUInfo> = emptyList()
         private set
     var isCloneAdapter: Boolean = true  // Assume clone until proven otherwise
         private set
+    @Volatile
     var currentECU: ECUInfo? = null
+        private set
+    /** Human readable reason for the last connection failure (Romanian, shown in UI). */
+    @Volatile
+    var lastError: String = ""
         private set
 
     private var onStateChanged: ((ConnectionState) -> Unit)? = null
@@ -72,22 +100,29 @@ class ELM327Manager(private val context: Context) {
 
     // ── Bluetooth ──
     private val bluetoothManager by lazy {
-        context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     }
     private val bluetoothAdapter: BluetoothAdapter? by lazy {
-        bluetoothManager.adapter
+        bluetoothManager?.adapter
     }
+    @Volatile
     private var socket: BluetoothSocket? = null
+    @Volatile
     private var inputStream: InputStream? = null
+    @Volatile
     private var outputStream: OutputStream? = null
 
     // ── Mutex for serial access ──
     private val commandMutex = Mutex()
 
     // ── Current ECU filter state ──
+    @Volatile
     private var currentRxFilter: String = ""
+    @Volatile
     private var currentFCHeader: String = ""
-    private var canBusActive: Boolean = false
+    @Volatile
+    private var lastEcuResponseAt: Long = 0L
+    private var silentTimeouts = 0
 
     fun setOnStateChanged(listener: (ConnectionState) -> Unit) {
         onStateChanged = listener
@@ -107,68 +142,152 @@ class ELM327Manager(private val context: Context) {
         onLog?.invoke(msg)
     }
 
+    /** Milliseconds since the selected ECU last answered anything (keeps the UDS session alive). */
+    fun msSinceLastEcuResponse(): Long =
+        if (lastEcuResponseAt == 0L) Long.MAX_VALUE else SystemClock.elapsedRealtime() - lastEcuResponseAt
+
     // ═══════════════════════════════════════════════════════
     // BLUETOOTH CONNECTION
     // ═══════════════════════════════════════════════════════
 
+    val isBluetoothEnabled: Boolean
+        get() = try {
+            bluetoothAdapter?.isEnabled == true
+        } catch (e: SecurityException) {
+            false
+        }
+
+    /** Paired devices, or an empty list if the Bluetooth permission is not granted yet. */
     @SuppressLint("MissingPermission")
     fun getPairedDevices(): List<BluetoothDevice> {
-        return bluetoothAdapter?.bondedDevices?.toList() ?: emptyList()
+        return try {
+            bluetoothAdapter?.bondedDevices?.toList() ?: emptyList()
+        } catch (e: SecurityException) {
+            emptyList()
+        }
     }
 
     @SuppressLint("MissingPermission")
     suspend fun connect(device: BluetoothDevice): Boolean = withContext(Dispatchers.IO) {
+        closeSocket()
+        resetEcuState()
+        lastError = ""
         try {
             setState(ConnectionState.CONNECTING)
-            log("Connecting to ${device.name} (${device.address})...")
+            val name = device.name ?: device.address
+            log("Connecting to $name (${device.address})...")
 
-            bluetoothAdapter?.cancelDiscovery()
+            try {
+                bluetoothAdapter?.cancelDiscovery()
+            } catch (e: SecurityException) {
+                // BLUETOOTH_SCAN not granted: discovery is not ours to cancel, carry on
+            }
 
-            socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
-            socket?.connect()
+            val s = openSocket(device)
+            socket = s
+            inputStream = s.inputStream
+            outputStream = s.outputStream
 
-            inputStream = socket?.inputStream
-            outputStream = socket?.outputStream
-
-            connectedDeviceName = device.name ?: device.address
+            connectedDeviceName = name
             setState(ConnectionState.CONNECTED)
-            log("Bluetooth connected to $connectedDeviceName")
+            log("Bluetooth connected to $name")
 
-            // Initialize ELM327
-            val initialized = initializeELM327()
-            if (initialized) {
+            if (initializeELM327()) {
                 setState(ConnectionState.READY)
                 log("ELM327 ready")
                 true
             } else {
                 log("ELM327 initialization failed")
+                if (lastError.isEmpty()) lastError = "Initializarea ELM327 a esuat"
+                closeSocket()
                 setState(ConnectionState.ERROR)
                 false
             }
         } catch (e: IOException) {
             log("Connection failed: ${e.message}")
+            lastError = "Conexiunea Bluetooth a esuat (adaptor oprit sau in afara razei)"
+            closeSocket()
             setState(ConnectionState.ERROR)
-            disconnect()
+            false
+        } catch (e: SecurityException) {
+            log("Bluetooth permission missing: ${e.message}")
+            lastError = "Permisiunea Bluetooth nu este acordata"
+            closeSocket()
+            setState(ConnectionState.ERROR)
             false
         }
     }
 
-    fun disconnect() {
+    /** Secure RFCOMM first; many clone adapters only accept the insecure variant. */
+    @SuppressLint("MissingPermission")
+    private fun openSocket(device: BluetoothDevice): BluetoothSocket {
+        val secure = device.createRfcommSocketToServiceRecord(SPP_UUID)
         try {
-            canBusActive = false
-            currentRxFilter = ""
-            currentFCHeader = ""
-            currentECU = null
-            detectedECUs = emptyList()
-            inputStream?.close()
-            outputStream?.close()
-            socket?.close()
+            secure.connect()
+            return secure
         } catch (e: IOException) {
-            log("Disconnect error: ${e.message}")
-        } finally {
-            inputStream = null
-            outputStream = null
-            socket = null
+            log("Secure RFCOMM failed (${e.message}), trying insecure...")
+            try {
+                secure.close()
+            } catch (ignored: IOException) {
+            }
+        }
+        val insecure = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
+        try {
+            insecure.connect()
+            return insecure
+        } catch (e: IOException) {
+            try {
+                insecure.close()
+            } catch (ignored: IOException) {
+            }
+            throw e
+        }
+    }
+
+    fun disconnect() {
+        closeSocket()
+        resetEcuState()
+        connectedDeviceName = ""
+        setState(ConnectionState.DISCONNECTED)
+    }
+
+    private fun closeSocket() {
+        try {
+            inputStream?.close()
+        } catch (ignored: IOException) {
+        }
+        try {
+            outputStream?.close()
+        } catch (ignored: IOException) {
+        }
+        try {
+            socket?.close()
+        } catch (ignored: IOException) {
+        }
+        inputStream = null
+        outputStream = null
+        socket = null
+    }
+
+    private fun resetEcuState() {
+        currentRxFilter = ""
+        currentFCHeader = ""
+        currentECU = null
+        detectedECUs = emptyList()
+        lastEcuResponseAt = 0L
+        silentTimeouts = 0
+    }
+
+    /** The link died underneath us (adapter unplugged, out of range, ignition off). */
+    private fun handleConnectionLost(reason: String?) {
+        if (socket == null) return
+        log("Connection lost: $reason")
+        val wasReady = connectionState == ConnectionState.READY
+        closeSocket()
+        resetEcuState()
+        if (wasReady) {
+            lastError = "Conexiunea cu adaptorul s-a pierdut"
             connectedDeviceName = ""
             setState(ConnectionState.DISCONNECTED)
         }
@@ -182,130 +301,141 @@ class ELM327Manager(private val context: Context) {
     // ═══════════════════════════════════════════════════════
 
     private suspend fun initializeELM327(): Boolean {
-        try {
-            setState(ConnectionState.INITIALIZING)
+        setState(ConnectionState.INITIALIZING)
 
-            // Reset ELM327 (ONLY at startup, never after CAN is active)
-            val resetResponse = sendRawDirect("ATZ")
-            log("ATZ -> $resetResponse")
-            delay(1000)
-
-            // Parse version
-            elmVersion = resetResponse.lines().find { it.contains("ELM327") } ?: "Unknown"
-            log("ELM327 version: $elmVersion")
-
-            // Core initialization — MUST keep ATH1/ATS1
-            val initCommands = listOf(
-                PSAProtocol.AT.ECHO_OFF,          // ATE0
-                PSAProtocol.AT.LINEFEED_OFF,       // ATL0
-                PSAProtocol.AT.HEADERS_ON,         // ATH1 — CRITICAL: never switch off
-                PSAProtocol.AT.SPACES_ON,          // ATS1 — CRITICAL: never switch off
-                PSAProtocol.AT.PROTOCOL_CAN_500K_11BIT,  // ATSP6
-                PSAProtocol.AT.SET_TIMEOUT,        // ATST64
-                PSAProtocol.AT.ADAPTIVE_TIMING_ON  // ATAT1
-            )
-
-            for (cmd in initCommands) {
-                val response = sendRawDirect(cmd)
-                log("$cmd -> $response")
-                if (response.contains("ERROR") || response.contains("?")) {
-                    log("WARNING: Command $cmd failed")
-                }
-                delay(100)
-            }
-
-            // Setup CAN protocol — detect ECUs with OBD2 broadcast
-            val canSetup = setupCANProtocol()
-            if (canSetup) {
-                canBusActive = true
-                // Switch to FAPlite mode for clone adapter compatibility
-                switchToFAPliteMode()
-            }
-
-            return canSetup
-        } catch (e: Exception) {
-            log("Init error: ${e.message}")
+        // Reset ELM327 (ONLY at startup, never after CAN is active)
+        val resetResponse = sendRawDirect("ATZ", SLOW_TIMEOUT_MS)
+        if (resetResponse.startsWith("ERROR")) {
+            lastError = "Adaptorul nu raspunde"
             return false
         }
+        elmVersion = resetResponse.lines().find { it.contains("ELM327") } ?: "Unknown"
+        log("ELM327 version: $elmVersion")
+        delay(300)
+
+        // Core initialization — MUST keep ATH1/ATS1
+        val initCommands = listOf(
+            PSAProtocol.AT.ECHO_OFF,          // ATE0
+            PSAProtocol.AT.LINEFEED_OFF,       // ATL0
+            PSAProtocol.AT.HEADERS_ON,         // ATH1 — CRITICAL: never switch off
+            PSAProtocol.AT.SPACES_ON,          // ATS1 — CRITICAL: never switch off
+            PSAProtocol.AT.PROTOCOL_CAN_500K_11BIT,  // ATSP6
+            PSAProtocol.AT.SET_TIMEOUT,        // ATST64
+            PSAProtocol.AT.ADAPTIVE_TIMING_ON  // ATAT1
+        )
+        for (cmd in initCommands) {
+            if (!at(cmd)) log("WARNING: $cmd not acknowledged")
+        }
+
+        if (socket == null) {
+            lastError = "Adaptorul nu raspunde"
+            return false
+        }
+
+        // Detect ECUs, then switch to FAPlite mode for clone adapter compatibility
+        if (!detectECUs()) {
+            lastError = "Niciun ECU nu raspunde. Verificati ca este pus contactul."
+            return false
+        }
+        switchToFAPliteMode()
+        return true
     }
 
     /**
-     * Setup CAN protocol: send 0100 (supported PIDs) to detect ECUs on the bus.
-     * Parses response headers to discover ECU addresses.
+     * Find the ECUs on the bus.
+     *
+     * Step 1: OBD2 0100 on broadcast, ECUs identified by the response headers.
+     * Step 2: every known ECU that did not show up is probed directly with TesterPresent.
+     *
+     * Step 2 is what keeps the ECU list stable: TCM and BSI do not reliably answer
+     * OBD2 0100, so relying on step 1 alone made them appear and disappear between
+     * connections.
      */
-    private suspend fun setupCANProtocol(): Boolean {
-        log("Setting up CAN protocol...")
+    private suspend fun detectECUs(): Boolean {
+        log("Detecting ECUs...")
+        val found = LinkedHashMap<String, ECUInfo>()
 
-        val response = sendRawDirect(PSAProtocol.OBD2.SUPPORTED_PIDS)
-        log("0100 -> $response")
-
-        if (response.contains("NO DATA") || response.contains("UNABLE") || response.contains("ERROR")) {
-            log("No CAN bus response — check ignition and adapter")
-            return false
+        for (attempt in 1..3) {
+            val response = sendRawDirect(PSAProtocol.OBD2.SUPPORTED_PIDS, SLOW_TIMEOUT_MS)
+            for (msg in ElmResponseParser.parseMessages(response)) {
+                val matched = PSAProtocol.ECU.ALL.find { it.rxAddress == msg.source } ?: continue
+                found[matched.rxAddress] = ECUInfo(matched.code, matched.name, matched.txAddress, matched.rxAddress)
+            }
+            if (found.isNotEmpty() || socket == null) break
+            log("0100: no ECU answered (attempt $attempt/3)")
+            delay(400)
         }
 
-        // Parse ECU addresses from response headers
-        // Format with ATH1: "7E8 06 41 00 BE 3F A8 13"
-        val ecuSet = mutableSetOf<ECUInfo>()
-        for (line in response.lines()) {
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) continue
-
-            val rxAddr = trimmed.take(3).uppercase()
-            val matched = PSAProtocol.ECU.ALL.find { it.rxAddress == rxAddr }
-            if (matched != null) {
-                ecuSet.add(ECUInfo(matched.code, matched.name, matched.txAddress, matched.rxAddress))
-                log("Detected ECU: ${matched.code} (${matched.name}) TX=${matched.txAddress} RX=${matched.rxAddress}")
+        for (ecu in PSAProtocol.ECU.ALL) {
+            if (found.containsKey(ecu.rxAddress) || socket == null) continue
+            if (probeECU(ecu)) {
+                found[ecu.rxAddress] = ECUInfo(ecu.code, ecu.name, ecu.txAddress, ecu.rxAddress)
             }
         }
+        // The probe moved the RX filter around; force a full re-apply on next selection
+        currentRxFilter = ""
+        currentFCHeader = ""
 
-        detectedECUs = ecuSet.toList()
+        // Keep a fixed order (ECM, TCM, BSI) regardless of who answered first
+        detectedECUs = PSAProtocol.ECU.ALL.mapNotNull { found[it.rxAddress] }
+        for (ecu in detectedECUs) {
+            log("Detected ECU: ${ecu.code} (${ecu.name}) TX=${ecu.txAddress} RX=${ecu.rxAddress}")
+        }
         log("Found ${detectedECUs.size} ECU(s)")
         return detectedECUs.isNotEmpty()
     }
 
+    private suspend fun probeECU(ecu: PSAProtocol.ECUAddress): Boolean {
+        if (!at(PSAProtocol.AT.setReceiveAddress(ecu.rxAddress))) return false
+        val response = sendRawDirect(PSAProtocol.UDS.TESTER_PRESENT)
+        return ElmResponseParser.parseMessages(response).any { it.source == ecu.rxAddress }
+    }
+
     /**
      * Switch to FAPlite-compatible mode for clone ELM327 adapters.
-     * Sets up CAN filter and flow control using broadcast addressing.
-     *
-     * FAPlite reference: ATCRA7E8 → ATFCSH7E0 → ATFCSD300000 → ATFCSM1
-     * Then ALL communication goes through ATSH7DF (broadcast).
+     * FAPlite reference: ATCRA7E8 → ATFCSH7E0 → ATFCSD300000 → ATFCSM1,
+     * then ALL communication goes through ATSH7DF (broadcast).
      */
     private suspend fun switchToFAPliteMode() {
+        val defaultECU = detectedECUs.find { it.code == "ECM" } ?: detectedECUs.firstOrNull() ?: return
         log("Switching to FAPlite mode (clone-compatible broadcast)...")
-
-        // Default to ECM (motor) if available
-        val defaultECU = detectedECUs.find { it.code == "ECM" } ?: detectedECUs.firstOrNull()
-        if (defaultECU == null) {
-            log("No ECU to set FAPlite mode for")
-            return
+        if (applyEcuFilter(defaultECU.txAddress, defaultECU.rxAddress)) {
+            log("FAPlite mode active: TX=broadcast(7DF) RX-filter=${defaultECU.rxAddress} FC=${defaultECU.txAddress}")
         }
+    }
 
-        // Set RX filter — only receive from target ECU
-        val craResp = sendRawDirect(PSAProtocol.AT.setReceiveAddress(defaultECU.rxAddress))
-        log("ATCRA${defaultECU.rxAddress} -> $craResp")
+    /**
+     * The one place that points the adapter at an ECU. Must be called with the
+     * mutex held (or during initialization). No-op if the ECU is already selected.
+     */
+    private suspend fun applyEcuFilter(txAddress: String, rxAddress: String): Boolean {
+        val tx = txAddress.uppercase()
+        val rx = rxAddress.uppercase()
+        if (currentRxFilter == rx && currentFCHeader == tx) return true
 
-        // Set flow control header — physical TX address
-        val fcshResp = sendRawDirect(PSAProtocol.AT.setFlowControlHeader(defaultECU.txAddress))
-        log("ATFCSH${defaultECU.txAddress} -> $fcshResp")
+        // RX filter — without it the answer drowns in frames from other ECUs
+        if (!at(PSAProtocol.AT.setReceiveAddress(rx))) {
+            log("ATCRA$rx failed — cannot select ECU")
+            currentRxFilter = ""
+            currentFCHeader = ""
+            return false
+        }
+        // Flow control to the physical address — needed for multi-frame answers
+        val fcOk = at(PSAProtocol.AT.setFlowControlHeader(tx)) and
+            at(PSAProtocol.AT.FC_DATA) and
+            at(PSAProtocol.AT.FC_MODE_USER)
+        if (!fcOk) log("WARNING: flow control setup failed — multi-frame answers may be truncated")
 
-        // Set flow control data: ContinueToSend, no block limit
-        val fcsdResp = sendRawDirect(PSAProtocol.AT.FC_DATA)
-        log("ATFCSD300000 -> $fcsdResp")
+        // ALWAYS transmit on broadcast (the ONLY header that works on clones)
+        at(PSAProtocol.AT.SET_HEADER_BROADCAST)
 
-        // Set flow control mode: User Defined
-        val fcsmResp = sendRawDirect(PSAProtocol.AT.FC_MODE_USER)
-        log("ATFCSM1 -> $fcsmResp")
-
-        // Set broadcast header (the ONLY header that works on clones)
-        val shResp = sendRawDirect(PSAProtocol.AT.SET_HEADER_BROADCAST)
-        log("ATSH7DF -> $shResp")
-
-        currentRxFilter = defaultECU.rxAddress
-        currentFCHeader = defaultECU.txAddress
-        currentECU = defaultECU
-
-        log("FAPlite mode active: TX=broadcast(7DF) RX-filter=${defaultECU.rxAddress} FC=${defaultECU.txAddress}")
+        currentRxFilter = rx
+        currentFCHeader = tx
+        lastEcuResponseAt = 0L
+        currentECU = detectedECUs.find { it.txAddress == tx }
+            ?: PSAProtocol.ECU.ALL.find { it.txAddress == tx }?.let { ECUInfo(it.code, it.name, tx, rx) }
+            ?: ECUInfo("UNK", "Unknown", tx, rx)
+        return true
     }
 
     // ═══════════════════════════════════════════════════════
@@ -313,52 +443,10 @@ class ELM327Manager(private val context: Context) {
     // ═══════════════════════════════════════════════════════
 
     /**
-     * Select an ECU for communication.
-     * On clone adapters: uses ATSH7DF + ATCRA + ATFCSH instead of direct ATSH.
+     * Select an ECU for communication (ATCRA + ATFCSH + ATSH7DF, never a physical ATSH).
      */
     suspend fun selectECU(txAddress: String, rxAddress: String): Boolean = commandMutex.withLock {
-        try {
-            log("Selecting ECU TX=$txAddress RX=$rxAddress")
-
-            // Skip if already targeting this ECU
-            if (currentRxFilter == rxAddress && currentFCHeader == txAddress) {
-                log("ECU already selected")
-                return true
-            }
-
-            // CLONE MODE: Never send ATSH with physical address
-            // Set RX filter to target ECU
-            val craResp = sendRawDirect(PSAProtocol.AT.setReceiveAddress(rxAddress))
-            if (craResp.contains("ERROR")) {
-                log("ATCRA failed: $craResp")
-                return false
-            }
-
-            // Set flow control header
-            val fcshResp = sendRawDirect(PSAProtocol.AT.setFlowControlHeader(txAddress))
-            if (fcshResp.contains("ERROR")) {
-                log("ATFCSH failed: $fcshResp")
-                return false
-            }
-
-            // Flow control data
-            sendRawDirect(PSAProtocol.AT.FC_DATA)
-            sendRawDirect(PSAProtocol.AT.FC_MODE_USER)
-
-            // ALWAYS broadcast
-            sendRawDirect(PSAProtocol.AT.SET_HEADER_BROADCAST)
-
-            currentRxFilter = rxAddress
-            currentFCHeader = txAddress
-            currentECU = detectedECUs.find { it.txAddress == txAddress }
-                ?: ECUInfo("UNK", "Unknown", txAddress, rxAddress)
-
-            log("ECU selected: ${currentECU?.code} via broadcast")
-            return true
-        } catch (e: Exception) {
-            log("selectECU error: ${e.message}")
-            return false
-        }
+        applyEcuFilter(txAddress, rxAddress)
     }
 
     /**
@@ -378,53 +466,58 @@ class ELM327Manager(private val context: Context) {
     }
 
     // ═══════════════════════════════════════════════════════
-    // LEVEL 2: sendCommand() — Intercepts ATSH from DiagnosticService
+    // UDS REQUESTS
     // ═══════════════════════════════════════════════════════
 
     /**
-     * Send a diagnostic command, intercepting any ATSH with physical address.
-     * Used by DiagnosticService for all ECU communication.
-     *
-     * If the command starts with "ATSH" and is NOT "ATSH7DF",
-     * it's intercepted and converted to ATCRA + ATFCSH + ATSH7DF.
+     * Send one UDS request (hex, e.g. "22D41F") to the selected ECU and classify the answer.
+     * "Response pending" frames are skipped, ISO-TP lengths are honoured, and only
+     * answers coming from the selected ECU are accepted.
+     */
+    suspend fun requestUds(request: String): UdsReply = commandMutex.withLock {
+        val req = request.trim().uppercase()
+        val sid = req.take(2).toIntOrNull(16) ?: return@withLock UdsReply.NoResponse
+
+        val response = sendRawDirect(req)
+        val msg = ElmResponseParser.firstMessage(response, currentRxFilter)
+            ?: return@withLock UdsReply.NoResponse
+
+        lastEcuResponseAt = SystemClock.elapsedRealtime()
+        if (!msg.complete) {
+            log("WARNING: incomplete multi-frame answer to $req (${msg.payload.size} bytes received)")
+        }
+        when {
+            msg.isNegative -> UdsReply.Negative(msg.payload.getOrElse(2) { 0 })
+            msg.payload[0] == sid + PSAProtocol.UDS.POSITIVE_RESPONSE_OFFSET ->
+                UdsReply.Positive(msg.payload, msg.complete)
+            else -> {
+                log("Unexpected answer to $req")
+                UdsReply.NoResponse
+            }
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // LEVEL 2: sendCommand() — Intercepts ATSH
+    // ═══════════════════════════════════════════════════════
+
+    /**
+     * Send a command, intercepting any ATSH with a physical address and
+     * converting it to ATCRA + ATFCSH + ATSH7DF.
      */
     suspend fun sendCommand(command: String): String = commandMutex.withLock {
         val cmd = command.trim().uppercase()
-
-        // ── ATSH INTERCEPTION ──
-        if (cmd.startsWith("ATSH") && cmd != "ATSH7DF") {
-            val physicalAddr = cmd.removePrefix("ATSH")
-            log("INTERCEPTED ATSH$physicalAddr → converting to broadcast mode")
-            return@withLock interceptATSH(physicalAddr)
+        if (isPhysicalATSH(cmd)) {
+            return@withLock interceptATSH(cmd.removePrefix("ATSH"))
         }
-
-        // Normal command — send directly
-        return@withLock sendRawDirect(cmd)
+        sendRawDirect(cmd)
     }
 
-    /**
-     * Convert a physical ATSH to broadcast mode with CRA + FCSH filters.
-     */
+    private fun isPhysicalATSH(cmd: String) = cmd.startsWith("ATSH") && cmd != PSAProtocol.AT.SET_HEADER_BROADCAST
+
     private suspend fun interceptATSH(physicalTxAddr: String): String {
-        // Determine RX address from TX
-        val rxAddr = txToRx(physicalTxAddr)
-
-        log("  → ATCRA$rxAddr")
-        sendRawDirect(PSAProtocol.AT.setReceiveAddress(rxAddr))
-
-        log("  → ATFCSH$physicalTxAddr")
-        sendRawDirect(PSAProtocol.AT.setFlowControlHeader(physicalTxAddr))
-
-        sendRawDirect(PSAProtocol.AT.FC_DATA)
-        sendRawDirect(PSAProtocol.AT.FC_MODE_USER)
-
-        log("  → ATSH7DF")
-        val result = sendRawDirect(PSAProtocol.AT.SET_HEADER_BROADCAST)
-
-        currentRxFilter = rxAddr
-        currentFCHeader = physicalTxAddr
-
-        return result
+        log("INTERCEPTED ATSH$physicalTxAddr → broadcast mode")
+        return if (applyEcuFilter(physicalTxAddr, txToRx(physicalTxAddr))) "OK" else "?"
     }
 
     // ═══════════════════════════════════════════════════════
@@ -432,36 +525,26 @@ class ELM327Manager(private val context: Context) {
     // ═══════════════════════════════════════════════════════
 
     /**
-     * Send raw data/command with optional pre-commands.
-     * Used by DTCManager, TesterPresent, ECUIdentifier, etc.
-     *
-     * Pre-commands that contain ATSH are intercepted and converted.
-     * Everything runs within the same mutex lock to prevent race conditions.
+     * Send raw data/command with optional pre-commands, all within one mutex
+     * session. Pre-commands that contain a physical ATSH are intercepted.
      */
     suspend fun sendRaw(
         data: String,
         preCommands: List<String> = emptyList()
     ): String = commandMutex.withLock {
-        // Process pre-commands (intercept any ATSH)
         for (preCmd in preCommands) {
             val cmd = preCmd.trim().uppercase()
-            if (cmd.startsWith("ATSH") && cmd != "ATSH7DF") {
-                val physicalAddr = cmd.removePrefix("ATSH")
-                log("sendRaw: INTERCEPTED pre-command ATSH$physicalAddr")
-                interceptATSH(physicalAddr)
+            if (isPhysicalATSH(cmd)) {
+                interceptATSH(cmd.removePrefix("ATSH"))
             } else {
                 sendRawDirect(cmd)
             }
-            delay(50)
         }
-
-        // Send the actual data
-        return@withLock sendRawDirect(data.trim().uppercase())
+        sendRawDirect(data.trim().uppercase())
     }
 
     /**
-     * Send raw data without pre-commands (convenience method).
-     * Still uses mutex for thread safety.
+     * Send raw data without pre-commands. Still uses the mutex for thread safety.
      */
     suspend fun sendRawSimple(data: String): String = commandMutex.withLock {
         sendRawDirect(data.trim().uppercase())
@@ -471,143 +554,84 @@ class ELM327Manager(private val context: Context) {
     // LOW-LEVEL SERIAL COMMUNICATION
     // ═══════════════════════════════════════════════════════
 
+    private suspend fun at(command: String): Boolean = sendRawDirect(command).contains("OK")
+
     /**
      * Direct serial send/receive — NO mutex, NO interception.
      * Only called from within locked contexts.
+     *
+     * Runs as NonCancellable: if a coroutine were cancelled between writing a command
+     * and reading its answer, that answer would stay in the buffer and be read as the
+     * answer to the NEXT command, shifting every following response by one.
      */
-    private suspend fun sendRawDirect(command: String): String = withContext(Dispatchers.IO) {
-        val os = outputStream ?: return@withContext "ERROR: Not connected"
-        val ins = inputStream ?: return@withContext "ERROR: Not connected"
+    private suspend fun sendRawDirect(command: String, timeoutMs: Long = READ_TIMEOUT_MS): String =
+        withContext(NonCancellable + Dispatchers.IO) {
+            val os = outputStream ?: return@withContext NOT_CONNECTED
+            val ins = inputStream ?: return@withContext NOT_CONNECTED
 
-        try {
-            // Send command with CR
-            val cmdBytes = "$command\r".toByteArray()
-            os.write(cmdBytes)
-            os.flush()
+            try {
+                // Drop anything left over from a previous command that timed out
+                while (ins.available() > 0) {
+                    ins.skip(ins.available().toLong())
+                }
 
-            log("TX: $command")
+                os.write("$command\r".toByteArray(Charsets.US_ASCII))
+                os.flush()
 
-            // Read response until prompt '>'
-            val response = readResponse(ins)
-            val cleaned = cleanResponse(response, command)
-            log("RX: $cleaned")
+                val raw = readUntilPrompt(ins, timeoutMs)
+                if (raw == null) {
+                    log("$command → (timeout)")
+                    if (++silentTimeouts >= MAX_SILENT_TIMEOUTS) {
+                        handleConnectionLost("adapter stopped answering")
+                    }
+                    return@withContext "ERROR: Timeout"
+                }
+                silentTimeouts = 0
 
-            cleaned
-        } catch (e: IOException) {
-            log("IO Error: ${e.message}")
-            "ERROR: ${e.message}"
-        }
-    }
-
-    /**
-     * Read from input stream until '>' prompt is received.
-     */
-    private suspend fun readResponse(inputStream: InputStream): String {
-        val buffer = StringBuilder()
-        val startTime = System.currentTimeMillis()
-
-        while (System.currentTimeMillis() - startTime < READ_TIMEOUT_MS) {
-            if (inputStream.available() > 0) {
-                val byte = inputStream.read()
-                if (byte == -1) break
-                val char = byte.toChar()
-                if (char == PROMPT_CHAR) break
-                buffer.append(char)
-            } else {
-                delay(10)
+                val cleaned = cleanResponse(raw, command)
+                log("$command → ${cleaned.replace("\n", " | ")}")
+                cleaned
+            } catch (e: IOException) {
+                handleConnectionLost(e.message)
+                "ERROR: ${e.message}"
             }
         }
 
-        return buffer.toString()
+    /**
+     * Read until the '>' prompt. Returns null if nothing at all arrived in time.
+     */
+    private suspend fun readUntilPrompt(ins: InputStream, timeoutMs: Long): String? {
+        val sb = StringBuilder()
+        val buf = ByteArray(256)
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val available = ins.available()
+            if (available > 0) {
+                val read = ins.read(buf, 0, minOf(available, buf.size))
+                if (read < 0) throw IOException("Stream closed")
+                for (i in 0 until read) {
+                    val c = (buf[i].toInt() and 0xFF).toChar()
+                    if (c == PROMPT_CHAR) return sb.toString()
+                    if (c != '\u0000') sb.append(c)
+                }
+            } else {
+                delay(5)
+            }
+        }
+        return if (sb.isEmpty()) null else sb.toString()
     }
 
     /**
-     * Clean response: remove echoes, CRs, LFs, extra spaces.
+     * Clean response: one trimmed line per frame, without echo and "SEARCHING...".
      */
     private fun cleanResponse(raw: String, sentCommand: String): String {
         return raw
-            .replace("\r", "\n")
-            .replace(sentCommand, "", ignoreCase = true)
-            .lines()
+            .replace('\r', '\n')
+            .lineSequence()
             .map { it.trim() }
-            .filter { it.isNotEmpty() && it != "OK" && !it.startsWith("SEARCHING") }
+            .filter { it.isNotEmpty() && !it.equals(sentCommand, ignoreCase = true) && !it.startsWith("SEARCHING") }
             .joinToString("\n")
-    }
-
-    // ═══════════════════════════════════════════════════════
-    // RESPONSE PARSING UTILITIES
-    // ═══════════════════════════════════════════════════════
-
-    /**
-     * Parse UDS response bytes from ELM327 output.
-     * Input: "7E8 06 62 D4 1F 0C 5E" (with headers ON)
-     * Output: [0x62, 0xD4, 0x1F, 0x0C, 0x5E]
-     */
-    fun parseResponseBytes(response: String): List<Int>? {
-        val lines = response.lines().filter { it.isNotBlank() }
-        if (lines.isEmpty()) return null
-
-        // Check for errors
-        val firstLine = lines.first().trim()
-        if (firstLine.contains("NO DATA") || firstLine.contains("ERROR") ||
-            firstLine.contains("UNABLE") || firstLine.contains("?")) {
-            return null
-        }
-
-        // Single-frame response: "7E8 06 62 D4 1F 0C 5E"
-        // Multi-frame: first frame "7E8 10 0A 62 ..." then "7E8 21 ..."
-        val allBytes = mutableListOf<Int>()
-        var isMultiFrame = false
-
-        for (line in lines) {
-            val parts = line.trim().split("\\s+".toRegex())
-            if (parts.size < 2) continue
-
-            // Skip header (first element is CAN ID like 7E8)
-            val dataStart = if (parts[0].length == 3 && parts[0].all { it.isLetterOrDigit() }) 1 else 0
-
-            if (dataStart >= parts.size) continue
-
-            // Check for multi-frame
-            val firstByte = parts[dataStart].toIntOrNull(16) ?: continue
-
-            if (!isMultiFrame && (firstByte and 0xF0) == 0x10) {
-                // First Frame indicator (10 xx)
-                isMultiFrame = true
-                // Skip length bytes, start from actual data
-                for (i in (dataStart + 2) until parts.size) {
-                    parts[i].toIntOrNull(16)?.let { allBytes.add(it) }
-                }
-            } else if (isMultiFrame && (firstByte and 0xF0) == 0x20) {
-                // Consecutive Frame (21, 22, ...)
-                for (i in (dataStart + 1) until parts.size) {
-                    parts[i].toIntOrNull(16)?.let { allBytes.add(it) }
-                }
-            } else {
-                // Single Frame: first data byte is length
-                for (i in (dataStart + 1) until parts.size) {
-                    parts[i].toIntOrNull(16)?.let { allBytes.add(it) }
-                }
-            }
-        }
-
-        return if (allBytes.isNotEmpty()) allBytes else null
-    }
-
-    /**
-     * Check if response is a positive UDS response for a given service.
-     * Service 22 (ReadDataById) → positive response starts with 62
-     */
-    fun isPositiveResponse(responseBytes: List<Int>?, service: Int): Boolean {
-        if (responseBytes == null || responseBytes.isEmpty()) return false
-        return responseBytes[0] == service + PSAProtocol.UDS.POSITIVE_RESPONSE_OFFSET
-    }
-
-    /**
-     * Check if response is a negative response (7F).
-     */
-    fun isNegativeResponse(response: String): Boolean {
-        return response.contains(PSAProtocol.UDS.NEGATIVE_RESPONSE)
     }
 
     // ═══════════════════════════════════════════════════════
@@ -616,23 +640,11 @@ class ELM327Manager(private val context: Context) {
 
     /**
      * Map TX address to expected RX address.
-     * Standard OBD2: RX = TX + 8 (for 7Ex range)
-     * BSI: 765 → 76D
+     * Standard OBD2: RX = TX + 8 (for 7Ex range). BSI: 765 → 76D
      */
     private fun txToRx(txAddr: String): String {
-        return when (txAddr.uppercase()) {
-            "7E0" -> "7E8"
-            "7E1" -> "7E9"
-            "7E2" -> "7EA"
-            "7E3" -> "7EB"
-            "765" -> "76D"
-            "766" -> "76E"
-            "767" -> "76F"
-            else -> {
-                // Generic: try TX + 8
-                val txInt = txAddr.toIntOrNull(16) ?: return "7E8"
-                String.format("%03X", txInt + 8)
-            }
-        }
+        PSAProtocol.ECU.ALL.find { it.txAddress.equals(txAddr, ignoreCase = true) }?.let { return it.rxAddress }
+        val txInt = txAddr.toIntOrNull(16) ?: return PSAProtocol.ECU.ECM_RX
+        return String.format("%03X", txInt + 8)
     }
 }

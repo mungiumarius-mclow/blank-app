@@ -22,6 +22,8 @@ fun DPFScreen(
 ) {
     val dpfData by viewModel.dpfData.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val errorMessage by viewModel.errorMessage.collectAsState()
+    val soot = dpfData.sootLoading ?: 0.0
 
     LaunchedEffect(Unit) {
         viewModel.readDPFData()
@@ -57,6 +59,8 @@ fun DPFScreen(
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
+            errorMessage?.let { ErrorCard(it) }
+
             // Soot loading — main gauge
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -75,12 +79,12 @@ fun DPFScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "%.2f".format(dpfData.sootLoading),
+                        dpfData.sootLoading.fmt("%.2f"),
                         fontSize = 48.sp,
                         fontWeight = FontWeight.Bold,
                         color = when {
-                            dpfData.sootLoading > 35 -> MaterialTheme.colorScheme.error
-                            dpfData.sootLoading > 25 -> MaterialTheme.colorScheme.tertiary
+                            soot > 35 -> MaterialTheme.colorScheme.error
+                            soot > 25 -> MaterialTheme.colorScheme.tertiary
                             else -> MaterialTheme.colorScheme.secondary
                         }
                     )
@@ -91,13 +95,13 @@ fun DPFScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     LinearProgressIndicator(
-                        progress = { (dpfData.sootLoading / 45.0).toFloat().coerceIn(0f, 1f) },
+                        progress = (soot / 45.0).toFloat().coerceIn(0f, 1f),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(8.dp),
                         color = when {
-                            dpfData.sootLoading > 35 -> MaterialTheme.colorScheme.error
-                            dpfData.sootLoading > 25 -> MaterialTheme.colorScheme.tertiary
+                            soot > 35 -> MaterialTheme.colorScheme.error
+                            soot > 25 -> MaterialTheme.colorScheme.tertiary
                             else -> MaterialTheme.colorScheme.secondary
                         }
                     )
@@ -118,13 +122,13 @@ fun DPFScreen(
                 DPFValueCard(
                     modifier = Modifier.weight(1f),
                     label = "Temp. Intrare",
-                    value = "%.1f".format(dpfData.tempInlet),
+                    value = dpfData.tempInlet.fmt("%.1f"),
                     unit = "°C"
                 )
                 DPFValueCard(
                     modifier = Modifier.weight(1f),
                     label = "Temp. Iesire",
-                    value = "%.1f".format(dpfData.tempOutlet),
+                    value = dpfData.tempOutlet.fmt("%.1f"),
                     unit = "°C"
                 )
             }
@@ -133,7 +137,7 @@ fun DPFScreen(
             DPFValueCard(
                 modifier = Modifier.fillMaxWidth(),
                 label = "Presiune Diferentiala",
-                value = "%.2f".format(dpfData.differentialPressure),
+                value = dpfData.differentialPressure.fmt("%.2f"),
                 unit = "kPa"
             )
 
@@ -153,9 +157,9 @@ fun DPFScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Spacer(Modifier.height(8.dp))
-                    DPFInfoRow("Numar total regenerari", "${dpfData.regenCount}")
-                    DPFInfoRow("Km de la ultima regenerare", "%.0f km".format(dpfData.kmSinceRegen))
-                    DPFInfoRow("Status regenerare", dpfData.regenStatus)
+                    DPFInfoRow("Numar total regenerari", dpfData.regenCount?.toString() ?: NO_VALUE)
+                    DPFInfoRow("Km de la ultima regenerare", dpfData.kmSinceRegen.fmt("%.0f km"))
+                    DPFInfoRow("Status regenerare", dpfData.regenStatus ?: NO_VALUE)
                 }
             }
         }

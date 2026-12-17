@@ -23,6 +23,7 @@ fun InjectorScreen(
 ) {
     val injectorData by viewModel.injectorData.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val errorMessage by viewModel.errorMessage.collectAsState()
 
     LaunchedEffect(Unit) {
         viewModel.readInjectorData()
@@ -57,6 +58,8 @@ fun InjectorScreen(
             if (isLoading) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
+
+            errorMessage?.let { ErrorCard(it) }
 
             Text(
                 "DID D482 — InjectorCorrection",

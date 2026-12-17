@@ -1,23 +1,35 @@
 package com.psadiag.ui.viewmodel
 
-import android.annotation.SuppressLint
 import android.app.Application
 import android.bluetooth.BluetoothDevice
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.psadiag.bluetooth.ELM327Manager
-import com.psadiag.protocol.*
+import com.psadiag.protocol.DTCManager
+import com.psadiag.protocol.ECUIdentifier
+import com.psadiag.protocol.PSAGroupScanner
 import com.psadiag.service.DiagnosticService
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 class DiagViewModel(application: Application) : AndroidViewModel(application) {
 
+    companion object {
+        private const val MAX_LOG_LINES = 300
+        private const val LIVE_REFRESH_PAUSE_MS = 200L
+        private const val DEFAULT_ECU = "ECM"
+    }
+
     // ── Managers ──
-    val elm = ELM327Manager(application.applicationContext)
-    val diagnosticService = DiagnosticService(elm)
+    private val elm = ELM327Manager(application.applicationContext)
+    private val diagnosticService = DiagnosticService(elm)
 
     // ── Connection State ──
     private val _connectionState = MutableStateFlow(ELM327Manager.ConnectionState.DISCONNECTED)
@@ -37,6 +49,9 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
     private val _engineData = MutableStateFlow(DiagnosticService.EngineData())
     val engineData: StateFlow<DiagnosticService.EngineData> = _engineData.asStateFlow()
 
+    private val _isLive = MutableStateFlow(false)
+    val isLive: StateFlow<Boolean> = _isLive.asStateFlow()
+
     // ── DPF Data ──
     private val _dpfData = MutableStateFlow(DiagnosticService.DPFData())
     val dpfData: StateFlow<DiagnosticService.DPFData> = _dpfData.asStateFlow()
@@ -45,9 +60,9 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
     private val _injectorData = MutableStateFlow(DiagnosticService.InjectorData())
     val injectorData: StateFlow<DiagnosticService.InjectorData> = _injectorData.asStateFlow()
 
-    // ── DTC List ──
-    private val _dtcList = MutableStateFlow<List<DTCManager.DTC>>(emptyList())
-    val dtcList: StateFlow<List<DTCManager.DTC>> = _dtcList.asStateFlow()
+    // ── DTC List (null = not read successfully yet) ──
+    private val _dtcList = MutableStateFlow<List<DTCManager.DTC>?>(null)
+    val dtcList: StateFlow<List<DTCManager.DTC>?> = _dtcList.asStateFlow()
 
     // ── ECU Identification ──
     private val _ecuIdentification = MutableStateFlow(ECUIdentifier.ECUIdentification())
@@ -68,63 +83,106 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
-    // ── Live data refresh ──
+    @Volatile
     private var liveDataJob: Job? = null
+    private var runningOps = 0          // main thread only
+    @Volatile
+    private var userDisconnected = false
 
     init {
+        // Both listeners are invoked from IO threads: only thread-safe operations here.
         elm.setOnStateChanged { state ->
+            val previous = _connectionState.value
             _connectionState.value = state
             _connectedDeviceName.value = elm.connectedDeviceName
+
+            if (previous == ELM327Manager.ConnectionState.READY &&
+                state == ELM327Manager.ConnectionState.DISCONNECTED && !userDisconnected
+            ) {
+                // The link dropped by itself: tell the user instead of leaving dead screens
+                liveDataJob?.cancel()
+                _isLive.value = false
+                _detectedECUs.value = emptyList()
+                _selectedECU.value = null
+                _errorMessage.value = elm.lastError.ifEmpty { "Conexiunea s-a pierdut" }
+            }
         }
         elm.setOnLog { msg ->
-            val currentLogs = _logMessages.value.toMutableList()
-            currentLogs.add(msg)
-            // Keep last 200 log lines
-            if (currentLogs.size > 200) {
-                _logMessages.value = currentLogs.takeLast(200)
-            } else {
-                _logMessages.value = currentLogs
+            _logMessages.update { logs ->
+                if (logs.size >= MAX_LOG_LINES) logs.drop(logs.size - MAX_LOG_LINES + 1) + msg else logs + msg
             }
         }
     }
+
+    /**
+     * Run one diagnostic operation: loading indicator, error reporting and
+     * keeping the selected ECU in sync with what the adapter is really pointed at.
+     */
+    private fun launchOp(errorPrefix: String, block: suspend () -> Unit): Job = viewModelScope.launch {
+        runningOps++
+        _isLoading.value = true
+        _errorMessage.value = null
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _errorMessage.value = "$errorPrefix: ${e.message}"
+        } finally {
+            runningOps--
+            _isLoading.value = runningOps > 0
+            syncSelectedECU()
+        }
+    }
+
+    private fun syncSelectedECU() {
+        if (elm.isConnected) _selectedECU.value = elm.currentECU
+    }
+
+    /** DTC / identification / scan work on the ECU the user selected, not always on the engine. */
+    private fun selectedEcuCode(): String = _selectedECU.value?.code ?: DEFAULT_ECU
 
     // ═══════════════════════════════════════════════════════
     // BLUETOOTH
     // ═══════════════════════════════════════════════════════
 
-    @SuppressLint("MissingPermission")
+    val isBluetoothEnabled: Boolean get() = elm.isBluetoothEnabled
+
     fun getPairedDevices(): List<BluetoothDevice> = elm.getPairedDevices()
 
     fun connect(device: BluetoothDevice) {
-        viewModelScope.launch {
-            _isLoading.value = true
-            _errorMessage.value = null
-
-            val success = elm.connect(device)
-            if (success) {
+        if (_isLoading.value) return
+        userDisconnected = false
+        launchOp("Conectare esuata") {
+            clearResults()
+            diagnosticService.reset()
+            if (elm.connect(device)) {
                 _detectedECUs.value = elm.detectedECUs
                 _selectedECU.value = elm.currentECU
-
-                // Start TesterPresent
                 diagnosticService.testerPresent.start(viewModelScope)
             } else {
-                _errorMessage.value = "Conectare esuata"
+                throw IllegalStateException(elm.lastError.ifEmpty { "adaptorul nu raspunde" })
             }
-
-            _isLoading.value = false
         }
     }
 
     fun disconnect() {
-        liveDataJob?.cancel()
+        userDisconnected = true
+        stopLiveData()
         diagnosticService.testerPresent.stop()
         elm.disconnect()
+        diagnosticService.reset()
         _detectedECUs.value = emptyList()
         _selectedECU.value = null
+        clearResults()
+    }
+
+    private fun clearResults() {
         _engineData.value = DiagnosticService.EngineData()
         _dpfData.value = DiagnosticService.DPFData()
         _injectorData.value = DiagnosticService.InjectorData()
-        _dtcList.value = emptyList()
+        _dtcList.value = null
+        _ecuIdentification.value = ECUIdentifier.ECUIdentification()
         _didGroups.value = emptyList()
     }
 
@@ -133,15 +191,15 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
     // ═══════════════════════════════════════════════════════
 
     fun selectECU(ecu: ELM327Manager.ECUInfo) {
-        viewModelScope.launch {
-            _isLoading.value = true
-            val success = elm.selectECU(ecu.txAddress, ecu.rxAddress)
-            if (success) {
-                _selectedECU.value = ecu
-            } else {
-                _errorMessage.value = "Nu s-a putut selecta ECU ${ecu.code}"
+        if (ecu.code == _selectedECU.value?.code) return
+        launchOp("Selectare ECU") {
+            if (!elm.selectECU(ecu.txAddress, ecu.rxAddress)) {
+                throw IllegalStateException("nu s-a putut selecta ${ecu.code}")
             }
-            _isLoading.value = false
+            // Results on screen belong to the previous ECU
+            _dtcList.value = null
+            _ecuIdentification.value = ECUIdentifier.ECUIdentification()
+            _didGroups.value = emptyList()
         }
     }
 
@@ -150,16 +208,29 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
     // ═══════════════════════════════════════════════════════
 
     fun startLiveData() {
-        liveDataJob?.cancel()
-        liveDataJob = viewModelScope.launch(Dispatchers.IO) {
-            while (isActive && elm.isConnected) {
-                try {
-                    val data = diagnosticService.readEngineData()
-                    _engineData.value = data
-                } catch (e: Exception) {
-                    _errorMessage.value = "Eroare citire date: ${e.message}"
+        if (liveDataJob?.isActive == true) return
+        _errorMessage.value = null
+        liveDataJob = viewModelScope.launch {
+            _isLive.value = true
+            try {
+                while (isActive && elm.isConnected) {
+                    try {
+                        val data = diagnosticService.readEngineData()
+                        _engineData.value = data
+                        _errorMessage.value =
+                            if (data.hasAnyValue) null else "ECU-ul motor nu livreaza date live"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        _errorMessage.value = "Eroare citire date: ${e.message}"
+                        delay(1000)
+                    }
+                    // One cycle is ~10 requests; a short pause keeps the UI and TesterPresent breathing
+                    delay(LIVE_REFRESH_PAUSE_MS)
                 }
-                delay(500) // Refresh every 500ms
+            } finally {
+                _isLive.value = false
+                syncSelectedECU()
             }
         }
     }
@@ -167,104 +238,49 @@ class DiagViewModel(application: Application) : AndroidViewModel(application) {
     fun stopLiveData() {
         liveDataJob?.cancel()
         liveDataJob = null
+        _isLive.value = false
     }
 
     // ═══════════════════════════════════════════════════════
-    // DPF DATA
+    // DPF / INJECTORS
     // ═══════════════════════════════════════════════════════
 
-    fun readDPFData() {
-        viewModelScope.launch {
-            _isLoading.value = true
-            try {
-                _dpfData.value = diagnosticService.readDPFData()
-            } catch (e: Exception) {
-                _errorMessage.value = "Eroare citire DPF: ${e.message}"
-            }
-            _isLoading.value = false
-        }
+    fun readDPFData() = launchOp("Eroare citire DPF") {
+        _dpfData.value = diagnosticService.readDPFData()
     }
 
-    // ═══════════════════════════════════════════════════════
-    // INJECTOR DATA
-    // ═══════════════════════════════════════════════════════
-
-    fun readInjectorData() {
-        viewModelScope.launch {
-            _isLoading.value = true
-            try {
-                _injectorData.value = diagnosticService.readInjectorData()
-            } catch (e: Exception) {
-                _errorMessage.value = "Eroare citire injectoare: ${e.message}"
-            }
-            _isLoading.value = false
-        }
+    fun readInjectorData() = launchOp("Eroare citire injectoare") {
+        _injectorData.value = diagnosticService.readInjectorData()
     }
 
     // ═══════════════════════════════════════════════════════
     // DTC
     // ═══════════════════════════════════════════════════════
 
-    fun readDTCs(ecuCode: String = "ECM") {
-        viewModelScope.launch {
-            _isLoading.value = true
-            try {
-                _dtcList.value = diagnosticService.readDTCs(ecuCode)
-            } catch (e: Exception) {
-                _errorMessage.value = "Eroare citire DTC: ${e.message}"
-            }
-            _isLoading.value = false
-        }
+    fun readDTCs() = launchOp("Eroare citire DTC") {
+        _dtcList.value = null
+        _dtcList.value = diagnosticService.readDTCs(selectedEcuCode())
     }
 
-    fun clearDTCs(ecuCode: String = "ECM") {
-        viewModelScope.launch {
-            _isLoading.value = true
-            try {
-                val success = diagnosticService.clearDTCs(ecuCode)
-                if (success) {
-                    _dtcList.value = emptyList()
-                    _errorMessage.value = null
-                } else {
-                    _errorMessage.value = "Stergere DTC esuata"
-                }
-            } catch (e: Exception) {
-                _errorMessage.value = "Eroare stergere DTC: ${e.message}"
-            }
-            _isLoading.value = false
+    fun clearDTCs() = launchOp("Eroare stergere DTC") {
+        val ecu = selectedEcuCode()
+        if (!diagnosticService.clearDTCs(ecu)) {
+            throw IllegalStateException("ECU-ul nu a confirmat stergerea")
         }
+        // Read back instead of assuming: faults that are still present come straight back
+        _dtcList.value = diagnosticService.readDTCs(ecu)
     }
 
     // ═══════════════════════════════════════════════════════
-    // ECU IDENTIFICATION
+    // ECU IDENTIFICATION / DID GROUPS
     // ═══════════════════════════════════════════════════════
 
-    fun identifyECU(ecuCode: String = "ECM") {
-        viewModelScope.launch {
-            _isLoading.value = true
-            try {
-                _ecuIdentification.value = diagnosticService.identifyECU(ecuCode)
-            } catch (e: Exception) {
-                _errorMessage.value = "Eroare identificare ECU: ${e.message}"
-            }
-            _isLoading.value = false
-        }
+    fun identifyECU() = launchOp("Eroare identificare ECU") {
+        _ecuIdentification.value = diagnosticService.identifyECU(selectedEcuCode())
     }
 
-    // ═══════════════════════════════════════════════════════
-    // DID GROUP SCANNING
-    // ═══════════════════════════════════════════════════════
-
-    fun scanDIDGroups(ecuCode: String = "ECM") {
-        viewModelScope.launch {
-            _isLoading.value = true
-            try {
-                _didGroups.value = diagnosticService.scanDIDGroups(ecuCode)
-            } catch (e: Exception) {
-                _errorMessage.value = "Eroare scanare grupuri: ${e.message}"
-            }
-            _isLoading.value = false
-        }
+    fun scanDIDGroups() = launchOp("Eroare scanare grupuri") {
+        _didGroups.value = diagnosticService.scanDIDGroups(selectedEcuCode())
     }
 
     // ═══════════════════════════════════════════════════════

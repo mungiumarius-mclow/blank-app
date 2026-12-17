@@ -25,10 +25,14 @@ fun ECUInfoScreen(
     val didGroups by viewModel.didGroups.collectAsState()
     val logMessages by viewModel.logMessages.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val errorMessage by viewModel.errorMessage.collectAsState()
 
     var showLogs by remember { mutableStateOf(false) }
+    val activeGroups = remember(didGroups) { didGroups.filter { it.isActive } }
+    val logText = remember(logMessages) { logMessages.takeLast(80).joinToString("\n") }
 
-    LaunchedEffect(Unit) {
+    // Re-identify when the user switches ECU
+    LaunchedEffect(selectedECU?.code) {
         viewModel.identifyECU()
     }
 
@@ -71,6 +75,10 @@ fun ECUInfoScreen(
                 }
             }
 
+            errorMessage?.let { error ->
+                item { ErrorCard(error) }
+            }
+
             // Current ECU info
             item {
                 Card(
@@ -106,7 +114,7 @@ fun ECUInfoScreen(
                 )
             }
 
-            items(detectedECUs) { ecu ->
+            items(detectedECUs, key = { it.code }) { ecu ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -143,13 +151,13 @@ fun ECUInfoScreen(
             if (didGroups.isNotEmpty()) {
                 item {
                     Text(
-                        "Grupuri DID",
+                        if (activeGroups.isEmpty()) "Niciun grup DID activ" else "Grupuri DID active",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 8.dp)
                     )
                 }
-                items(didGroups.filter { it.isActive }) { group ->
+                items(activeGroups, key = { it.groupPrefix }) { group ->
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
@@ -205,7 +213,7 @@ fun ECUInfoScreen(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
                     ) {
                         Text(
-                            text = logMessages.takeLast(50).joinToString("\n"),
+                            text = logText,
                             modifier = Modifier.padding(8.dp),
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace

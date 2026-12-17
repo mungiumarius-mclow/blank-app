@@ -30,6 +30,8 @@ fun DashboardScreen(
     val detectedECUs by viewModel.detectedECUs.collectAsState()
     val selectedECU by viewModel.selectedECU.collectAsState()
     val connectedDevice by viewModel.connectedDeviceName.collectAsState()
+    val errorMessage by viewModel.errorMessage.collectAsState()
+    val isReady = connectionState == ELM327Manager.ConnectionState.READY
 
     Scaffold(
         topBar = {
@@ -70,8 +72,27 @@ fun DashboardScreen(
                 ConnectionStatusCard(connectionState, connectedDevice, selectedECU)
             }
 
+            errorMessage?.let { error ->
+                item { ErrorCard(error) }
+            }
+
+            // Not connected (link dropped, or the app was restored without a connection):
+            // offer the way back instead of an empty screen
+            if (!isReady) {
+                item {
+                    Button(
+                        onClick = onNavigateToBluetooth,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Bluetooth, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Conectare la adaptor")
+                    }
+                }
+            }
+
             // ECU selector
-            if (detectedECUs.isNotEmpty()) {
+            if (isReady && detectedECUs.isNotEmpty()) {
                 item {
                     Text(
                         "ECU-uri Detectate",
@@ -80,7 +101,7 @@ fun DashboardScreen(
                         modifier = Modifier.padding(top = 8.dp)
                     )
                 }
-                items(detectedECUs) { ecu ->
+                items(detectedECUs, key = { it.code }) { ecu ->
                     ECUCard(
                         ecu = ecu,
                         isSelected = ecu.code == selectedECU?.code,
@@ -90,7 +111,7 @@ fun DashboardScreen(
             }
 
             // Menu items
-            if (connectionState == ELM327Manager.ConnectionState.READY) {
+            if (isReady) {
                 item {
                     Text(
                         "Diagnostic",
@@ -111,7 +132,7 @@ fun DashboardScreen(
                 item {
                     MenuCard(
                         title = "Coduri Eroare (DTC)",
-                        subtitle = "Citire si stergere coduri eroare",
+                        subtitle = "Citire si stergere coduri — ${selectedECU?.code ?: "ECM"}",
                         icon = Icons.Default.Warning,
                         onClick = onNavigateToDTC
                     )
@@ -135,7 +156,7 @@ fun DashboardScreen(
                 item {
                     MenuCard(
                         title = "Informatii ECU",
-                        subtitle = "Part number, calibrare, protocol",
+                        subtitle = "Part number, calibrare, log — ${selectedECU?.code ?: "ECM"}",
                         icon = Icons.Default.Info,
                         onClick = onNavigateToECUInfo
                     )

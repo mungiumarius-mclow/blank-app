@@ -23,10 +23,11 @@ fun LiveDataScreen(
     onBack: () -> Unit
 ) {
     val engineData by viewModel.engineData.collectAsState()
-    val isLoading by viewModel.isLoading.collectAsState()
-    var isLive by remember { mutableStateOf(false) }
+    val isLive by viewModel.isLive.collectAsState()
+    val errorMessage by viewModel.errorMessage.collectAsState()
 
     DisposableEffect(Unit) {
+        viewModel.startLiveData()
         onDispose {
             viewModel.stopLiveData()
         }
@@ -47,11 +48,10 @@ fun LiveDataScreen(
                 actions = {
                     // Live toggle
                     IconButton(onClick = {
-                        isLive = !isLive
                         if (isLive) {
-                            viewModel.startLiveData()
-                        } else {
                             viewModel.stopLiveData()
+                        } else {
+                            viewModel.startLiveData()
                         }
                     }) {
                         Icon(
@@ -80,6 +80,10 @@ fun LiveDataScreen(
                 )
             }
 
+            errorMessage?.let {
+                ErrorCard(it, modifier = Modifier.padding(bottom = 8.dp))
+            }
+
             // Gauge grid
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
@@ -89,16 +93,16 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "RPM",
-                        value = "%.0f".format(engineData.rpm),
+                        value = engineData.rpm.fmt("%.0f"),
                         unit = "rpm",
-                        color = if (engineData.rpm > 4500) MaterialTheme.colorScheme.error
+                        color = if ((engineData.rpm ?: 4500.0) > 4500) MaterialTheme.colorScheme.error
                         else MaterialTheme.colorScheme.primary
                     )
                 }
                 item {
                     GaugeCard(
                         label = "Viteza",
-                        value = "%.0f".format(engineData.vehicleSpeed),
+                        value = engineData.vehicleSpeed.fmt("%.0f"),
                         unit = "km/h",
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -106,11 +110,11 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Temp. Apa",
-                        value = "%.1f".format(engineData.coolantTemp),
+                        value = engineData.coolantTemp.fmt("%.1f"),
                         unit = "°C",
                         color = when {
-                            engineData.coolantTemp > 100 -> MaterialTheme.colorScheme.error
-                            engineData.coolantTemp > 90 -> MaterialTheme.colorScheme.tertiary
+                            (engineData.coolantTemp ?: 100.0) > 100 -> MaterialTheme.colorScheme.error
+                            (engineData.coolantTemp ?: 90.0) > 90 -> MaterialTheme.colorScheme.tertiary
                             else -> MaterialTheme.colorScheme.secondary
                         }
                     )
@@ -118,11 +122,11 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Temp. Ulei",
-                        value = "%.1f".format(engineData.oilTemp),
+                        value = engineData.oilTemp.fmt("%.1f"),
                         unit = "°C",
                         color = when {
-                            engineData.oilTemp > 120 -> MaterialTheme.colorScheme.error
-                            engineData.oilTemp > 100 -> MaterialTheme.colorScheme.tertiary
+                            (engineData.oilTemp ?: 120.0) > 120 -> MaterialTheme.colorScheme.error
+                            (engineData.oilTemp ?: 100.0) > 100 -> MaterialTheme.colorScheme.tertiary
                             else -> MaterialTheme.colorScheme.secondary
                         }
                     )
@@ -130,7 +134,7 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Presiune Turbo",
-                        value = "%.1f".format(engineData.boostPressure),
+                        value = engineData.boostPressure.fmt("%.1f"),
                         unit = "kPa",
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -138,7 +142,7 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Sarcina Motor",
-                        value = "%.1f".format(engineData.engineLoad),
+                        value = engineData.engineLoad.fmt("%.1f"),
                         unit = "%",
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -146,7 +150,7 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Acceleratie",
-                        value = "%.1f".format(engineData.throttlePosition),
+                        value = engineData.throttlePosition.fmt("%.1f"),
                         unit = "%",
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -154,7 +158,7 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Aer Admisie",
-                        value = "%.1f".format(engineData.intakeAirTemp),
+                        value = engineData.intakeAirTemp.fmt("%.1f"),
                         unit = "°C",
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -162,11 +166,11 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Tensiune Bat.",
-                        value = "%.2f".format(engineData.batteryVoltage),
+                        value = engineData.batteryVoltage.fmt("%.2f"),
                         unit = "V",
                         color = when {
-                            engineData.batteryVoltage < 12.0 -> MaterialTheme.colorScheme.error
-                            engineData.batteryVoltage < 12.6 -> MaterialTheme.colorScheme.tertiary
+                            (engineData.batteryVoltage ?: 12.0) < 12.0 -> MaterialTheme.colorScheme.error
+                            (engineData.batteryVoltage ?: 12.6) < 12.6 -> MaterialTheme.colorScheme.tertiary
                             else -> MaterialTheme.colorScheme.secondary
                         }
                     )
@@ -174,7 +178,7 @@ fun LiveDataScreen(
                 item {
                     GaugeCard(
                         label = "Pres. Rampa",
-                        value = "%.1f".format(engineData.fuelRailPressure),
+                        value = engineData.fuelRailPressure.fmt("%.1f"),
                         unit = "bar",
                         color = MaterialTheme.colorScheme.primary
                     )

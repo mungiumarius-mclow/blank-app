@@ -1,7 +1,13 @@
 package com.psadiag.ui.screens
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -12,7 +18,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.psadiag.bluetooth.ELM327Manager
 import com.psadiag.ui.viewmodel.DiagViewModel
 
@@ -28,8 +39,32 @@ fun BluetoothScreen(
 
     var pairedDevices by remember { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
 
-    LaunchedEffect(Unit) {
+    val context = LocalContext.current
+    var hasPermission by remember { mutableStateOf(hasBluetoothPermission(context)) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasPermission = hasBluetoothPermission(context)
         pairedDevices = viewModel.getPairedDevices()
+    }
+
+    LaunchedEffect(Unit) {
+        if (!hasPermission) permissionLauncher.launch(BLUETOOTH_PERMISSIONS)
+    }
+
+    // Refresh on every return to the screen: the permission may have been granted,
+    // Bluetooth switched on or the adapter paired in system settings meanwhile.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasPermission = hasBluetoothPermission(context)
+                pairedDevices = viewModel.getPairedDevices()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Navigate to dashboard when connected
@@ -109,22 +144,9 @@ fun BluetoothScreen(
                 }
             }
 
-            // Error message
             errorMessage?.let { error ->
                 Spacer(Modifier.height(8.dp))
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                        Spacer(Modifier.width(8.dp))
-                        Text(error, color = MaterialTheme.colorScheme.onErrorContainer)
-                    }
-                }
+                ErrorCard(error)
             }
 
             Spacer(Modifier.height(16.dp))
@@ -137,13 +159,33 @@ fun BluetoothScreen(
 
             Spacer(Modifier.height(8.dp))
 
-            if (pairedDevices.isEmpty()) {
+            if (!hasPermission) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            "Aplicatia are nevoie de permisiunea Bluetooth (\"Dispozitive din apropiere\") " +
+                                "pentru a vedea adaptorul ELM327.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = { permissionLauncher.launch(BLUETOOTH_PERMISSIONS) }) {
+                            Text("Acorda permisiunea")
+                        }
+                    }
+                }
+            } else if (pairedDevices.isEmpty()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                 ) {
                     Text(
-                        "Nu exista dispozitive Bluetooth asociate.\nAsociati adaptorul ELM327 din Setari Android.",
+                        if (viewModel.isBluetoothEnabled)
+                            "Nu exista dispozitive Bluetooth asociate.\nAsociati adaptorul ELM327 din Setari Android."
+                        else
+                            "Bluetooth este oprit.\nPorniti Bluetooth din Setari Android.",
                         modifier = Modifier.padding(16.dp),
                         style = MaterialTheme.typography.bodyMedium
                     )
@@ -152,7 +194,7 @@ fun BluetoothScreen(
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    items(pairedDevices) { device ->
+                    items(pairedDevices, key = { it.address }) { device ->
                         BluetoothDeviceItem(
                             device = device,
                             isConnecting = isLoading,
@@ -166,6 +208,19 @@ fun BluetoothScreen(
         }
     }
 }
+
+/** Android 12+ needs runtime permissions; older versions get Bluetooth access at install time. */
+private val BLUETOOTH_PERMISSIONS: Array<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+    } else {
+        emptyArray()
+    }
+
+private fun hasBluetoothPermission(context: Context): Boolean =
+    BLUETOOTH_PERMISSIONS.all {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    }
 
 @SuppressLint("MissingPermission")
 @Composable

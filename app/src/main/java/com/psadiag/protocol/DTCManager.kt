@@ -3,21 +3,21 @@ package com.psadiag.protocol
 import android.util.Log
 import com.psadiag.bluetooth.ELM327Manager
 
+/** A diagnostic operation failed in a way the user should be told about. */
+class DiagnosticException(message: String) : Exception(message)
+
 /**
  * Manages Diagnostic Trouble Codes (DTC) reading and clearing.
  * Uses UDS services:
- *   - 19 02 FF: ReadDTCInformation (reportDTCByStatusMask)
+ *   - 19 02 {mask}: ReadDTCInformation (reportDTCByStatusMask)
  *   - 14 FF FF FF: ClearDiagnosticInformation
  */
 class DTCManager(private val elm: ELM327Manager) {
 
-    companion object {
-        private const val TAG = "DTCManager"
-    }
-
     data class DTC(
         val code: String,           // e.g., "P0420"
-        val rawBytes: String,       // e.g., "04 20"
+        val rawBytes: String,       // e.g., "04 20 00"
+        val failureType: Int,       // third DTC byte (failure type / symptom)
         val statusByte: Int,        // DTC status mask
         val description: String,    // Human-readable description
         val isActive: Boolean,      // Currently active
@@ -26,131 +26,98 @@ class DTCManager(private val elm: ELM327Manager) {
     )
 
     /**
-     * Read all DTCs from the currently selected ECU.
-     * Sends UDS 19 02 FF (ReadDTC by status mask, all statuses).
+     * Read the DTCs of the currently selected ECU.
+     *
+     * @throws DiagnosticException if the ECU did not answer or refused, so that
+     *         "no answer" is never shown to the user as "no faults".
      */
     suspend fun readDTCs(): List<DTC> {
-        Log.d(TAG, "Reading DTCs...")
-
-        // Open extended session first
-        elm.sendRawSimple(PSAProtocol.UDS.EXTENDED_SESSION)
-
-        // ReadDTCInformation: SubFunction 02 (reportDTCByStatusMask), mask FF (all)
-        val response = elm.sendRawSimple("${PSAProtocol.UDS.READ_DTC_INFO}02FF")
-        Log.d(TAG, "19 02 FF -> $response")
-
-        if (response.contains("NO DATA") || response.contains("ERROR")) {
-            Log.d(TAG, "No DTCs or ECU not responding")
-            return emptyList()
+        val request = "${PSAProtocol.UDS.READ_DTC_INFO}02%02X".format(RELEVANT_STATUS_MASK)
+        return when (val reply = elm.requestUds(request)) {
+            is ELM327Manager.UdsReply.NoResponse ->
+                throw DiagnosticException("ECU-ul nu raspunde la citirea codurilor")
+            is ELM327Manager.UdsReply.Negative ->
+                throw DiagnosticException("ECU-ul a refuzat citirea codurilor (NRC 0x%02X)".format(reply.nrc))
+            is ELM327Manager.UdsReply.Positive -> {
+                val dtcs = parseDTCRecords(reply.data)
+                Log.d(TAG, "Found ${dtcs.size} DTC(s)")
+                dtcs
+            }
         }
-
-        val bytes = elm.parseResponseBytes(response) ?: return emptyList()
-
-        // Positive response: 59 02 {availabilityMask} {DTC1_high} {DTC1_low} {DTC1_status} ...
-        if (bytes.isEmpty() || bytes[0] != 0x59) {
-            Log.w(TAG, "Unexpected response: ${bytes.joinToString(" ") { "%02X".format(it) }}")
-            return emptyList()
-        }
-
-        // Skip: 59 (response), 02 (subfunction), availabilityMask (1 byte)
-        val dtcData = bytes.drop(3)
-        if (dtcData.size < 3) {
-            Log.d(TAG, "No DTCs found")
-            return emptyList()
-        }
-
-        val dtcList = mutableListOf<DTC>()
-
-        // Each DTC = 3 bytes: highByte, lowByte, statusByte
-        var i = 0
-        while (i + 2 < dtcData.size) {
-            val highByte = dtcData[i]
-            val lowByte = dtcData[i + 1]
-            val statusByte = dtcData[i + 2]
-
-            val dtcCode = decodeDTC(highByte, lowByte)
-            val rawHex = "%02X %02X".format(highByte, lowByte)
-
-            val isActive = (statusByte and 0x01) != 0      // testFailed
-            val isPending = (statusByte and 0x04) != 0      // pendingDTC
-            val isStored = (statusByte and 0x08) != 0       // confirmedDTC
-
-            dtcList.add(
-                DTC(
-                    code = dtcCode,
-                    rawBytes = rawHex,
-                    statusByte = statusByte,
-                    description = getDTCDescription(dtcCode),
-                    isActive = isActive,
-                    isPending = isPending,
-                    isStored = isStored
-                )
-            )
-
-            Log.d(TAG, "DTC: $dtcCode (status=0x${"%02X".format(statusByte)}) active=$isActive stored=$isStored")
-            i += 3
-        }
-
-        Log.d(TAG, "Found ${dtcList.size} DTC(s)")
-        return dtcList
     }
 
     /**
-     * Clear all DTCs from the currently selected ECU.
-     * Sends UDS 14 FF FF FF (ClearDiagnosticInformation, all groups).
+     * Clear all DTCs. Sends UDS 14 FF FF FF (ClearDiagnosticInformation, all groups).
+     *
+     * NOTE: on clone adapters every request is transmitted on the functional
+     * (broadcast) address 7DF, so every ECU on the diagnostic CAN that honours a
+     * functional clear will clear its memory too, not only the selected one.
      */
     suspend fun clearDTCs(): Boolean {
-        Log.d(TAG, "Clearing DTCs...")
-
-        // Open extended session
-        elm.sendRawSimple(PSAProtocol.UDS.EXTENDED_SESSION)
-
-        // Clear DTCs
-        val response = elm.sendRawSimple("${PSAProtocol.UDS.CLEAR_DTC}FFFFFF")
-        Log.d(TAG, "14 FF FF FF -> $response")
-
-        val bytes = elm.parseResponseBytes(response)
-        val success = bytes != null && bytes.isNotEmpty() && bytes[0] == 0x54 // Positive response for 14
-
-        if (success) {
-            Log.d(TAG, "DTCs cleared successfully")
-        } else {
-            Log.w(TAG, "DTC clear failed: $response")
-        }
-
+        val reply = elm.requestUds("${PSAProtocol.UDS.CLEAR_DTC}FFFFFF")
+        val success = reply is ELM327Manager.UdsReply.Positive
+        if (!success) Log.w(TAG, "DTC clear failed: $reply")
         return success
     }
 
-    /**
-     * Decode 2 DTC bytes into standard format (P/C/B/U + 4 hex digits).
-     * Byte1: [TT][CC][XXXX] where TT=type, CC=second digit
-     * Byte2: [XXXX][XXXX]
-     */
-    private fun decodeDTC(highByte: Int, lowByte: Int): String {
-        val typeCode = (highByte shr 6) and 0x03
-        val prefix = when (typeCode) {
-            0 -> "P"  // Powertrain
-            1 -> "C"  // Chassis
-            2 -> "B"  // Body
-            3 -> "U"  // Network
-            else -> "P"
+    companion object {
+        private const val TAG = "DTCManager"
+
+        private const val STATUS_TEST_FAILED = 0x01
+        private const val STATUS_PENDING = 0x04
+        private const val STATUS_CONFIRMED = 0x08
+
+        /**
+         * Only faults that are failing now, pending or confirmed. With mask FF the ECU
+         * lists every DTC it supports ("test not completed" bits), which is not a fault list.
+         */
+        const val RELEVANT_STATUS_MASK = STATUS_TEST_FAILED or STATUS_PENDING or STATUS_CONFIRMED
+
+        /**
+         * Parse a positive answer to 19 02: 59 02 {availabilityMask} then one record per DTC.
+         * A UDS DTC record is 4 bytes: 3 DTC bytes (high, middle, failure type) + 1 status byte.
+         */
+        fun parseDTCRecords(response: List<Int>): List<DTC> {
+            if (response.size < 3 || response[0] != 0x59) return emptyList()
+
+            val dtcList = mutableListOf<DTC>()
+            var i = 3
+            while (i + 3 < response.size) {
+                val high = response[i]
+                val mid = response[i + 1]
+                val failureType = response[i + 2]
+                val status = response[i + 3]
+                i += 4
+
+                if (status and RELEVANT_STATUS_MASK == 0) continue
+
+                val code = decodeDTC(high, mid)
+                dtcList.add(
+                    DTC(
+                        code = code,
+                        rawBytes = "%02X %02X %02X".format(high, mid, failureType),
+                        failureType = failureType,
+                        statusByte = status,
+                        description = PSA_DTC_DESCRIPTIONS[code] ?: "Cod necunoscut",
+                        isActive = (status and STATUS_TEST_FAILED) != 0,
+                        isPending = (status and STATUS_PENDING) != 0,
+                        isStored = (status and STATUS_CONFIRMED) != 0
+                    )
+                )
+            }
+            return dtcList
         }
-        val secondDigit = (highByte shr 4) and 0x03
-        val thirdDigit = highByte and 0x0F
-        val fourthDigit = (lowByte shr 4) and 0x0F
-        val fifthDigit = lowByte and 0x0F
 
-        return "$prefix$secondDigit${"%X".format(thirdDigit)}${"%X".format(fourthDigit)}${"%X".format(fifthDigit)}"
-    }
+        /**
+         * Decode the first 2 DTC bytes into standard format (P/C/B/U + 4 hex digits).
+         * Byte1: [TT][CC][XXXX] where TT=type, CC=second digit. Byte2: [XXXX][XXXX]
+         */
+        fun decodeDTC(highByte: Int, lowByte: Int): String {
+            val prefix = "PCBU"[(highByte shr 6) and 0x03]
+            val secondDigit = (highByte shr 4) and 0x03
+            return "%c%d%X%02X".format(prefix, secondDigit, highByte and 0x0F, lowByte)
+        }
 
-    /**
-     * Get human-readable description for common PSA DTCs.
-     */
-    private fun getDTCDescription(code: String): String {
-        return PSA_DTC_DESCRIPTIONS[code] ?: "Unknown DTC"
-    }
-
-    companion object DTCDescriptions {
         val PSA_DTC_DESCRIPTIONS = mapOf(
             // Engine / Powertrain
             "P0100" to "Mass Air Flow Circuit Malfunction",

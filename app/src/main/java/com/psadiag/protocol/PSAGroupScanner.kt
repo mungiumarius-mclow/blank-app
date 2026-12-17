@@ -5,12 +5,15 @@ import com.psadiag.bluetooth.ELM327Manager
 
 /**
  * Scans for active DID groups (0-F) on the currently selected ECU.
- * Sends 22Dx00 for each group and checks for positive response (62) vs negative (7F).
+ * Sends 22Dx00 for each group and classifies the answer.
  */
 class PSAGroupScanner(private val elm: ELM327Manager) {
 
     companion object {
         private const val TAG = "PSAGroupScanner"
+
+        // The DID exists but cannot be read right now (conditions not correct / security access)
+        private val NRC_EXISTS_BUT_LOCKED = setOf(0x22, 0x33)
     }
 
     data class GroupScanResult(
@@ -22,63 +25,35 @@ class PSAGroupScanner(private val elm: ELM327Manager) {
 
     /**
      * Scan all 16 DID groups (D0xx through DFxx).
-     * Must be in extended diagnostic session first.
+     * The caller must have opened the extended diagnostic session.
      */
     suspend fun scanGroups(): List<GroupScanResult> {
-        Log.d(TAG, "Starting DID group scan...")
-
-        // Ensure extended session
-        elm.sendRawSimple(PSAProtocol.UDS.EXTENDED_SESSION)
-
         val results = mutableListOf<GroupScanResult>()
 
         for (groupIndex in 0..0xF) {
-            val groupPrefix = "D${"%X".format(groupIndex)}"
-            val did = "${groupPrefix}00"
-            val command = "${PSAProtocol.UDS.READ_DATA_BY_ID}$did"
+            val groupPrefix = "D%X".format(groupIndex)
+            val reply = elm.requestUds("${PSAProtocol.UDS.READ_DATA_BY_ID}${groupPrefix}00")
 
-            val response = elm.sendRawSimple(command)
-            val isActive = !response.contains("NO DATA") &&
-                    !response.contains("ERROR") &&
-                    !elm.isNegativeResponse(response)
-
-            val description = getGroupDescription(groupIndex)
-
-            results.add(GroupScanResult(groupIndex, groupPrefix, isActive, description))
-
-            if (isActive) {
-                Log.d(TAG, "Group $groupPrefix ($description): ACTIVE")
+            // Decided on the parsed answer: a plain text search for "7F" also matches
+            // ordinary data bytes and CAN IDs.
+            val isActive = when (reply) {
+                is ELM327Manager.UdsReply.Positive -> true
+                is ELM327Manager.UdsReply.Negative -> reply.nrc in NRC_EXISTS_BUT_LOCKED
+                is ELM327Manager.UdsReply.NoResponse -> false
             }
+            results.add(GroupScanResult(groupIndex, groupPrefix, isActive, getGroupDescription(groupIndex)))
         }
 
-        val activeCount = results.count { it.isActive }
-        Log.d(TAG, "Scan complete: $activeCount active groups out of 16")
-
+        Log.d(TAG, "Scan complete: ${results.count { it.isActive }} active groups out of 16")
         return results
     }
 
-    /**
-     * Get description for each DID group.
-     */
     private fun getGroupDescription(groupIndex: Int): String {
         return when (groupIndex) {
-            0x0 -> "Grup D0"
-            0x1 -> "Grup D1"
-            0x2 -> "Grup D2"
-            0x3 -> "Grup D3"
             0x4 -> "Motor (RPM, Temp, Turbo)"
             0x5 -> "DPF/FAP (Funingine, Temp, Regen)"
-            0x6 -> "Grup D6"
             0x7 -> "Baterie/Aditiv (Eolys, Tensiune)"
-            0x8 -> "Grup D8"
-            0x9 -> "Grup D9"
-            0xA -> "Grup DA"
-            0xB -> "Grup DB"
-            0xC -> "Grup DC"
-            0xD -> "Grup DD"
-            0xE -> "Grup DE"
-            0xF -> "Grup DF"
-            else -> "Necunoscut"
+            else -> "Grup D%X".format(groupIndex)
         }
     }
 }

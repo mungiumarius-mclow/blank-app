@@ -19,7 +19,9 @@ fun DTCScreen(
     viewModel: DiagViewModel,
     onBack: () -> Unit
 ) {
-    val dtcList by viewModel.dtcList.collectAsState()
+    val dtcResult by viewModel.dtcList.collectAsState()
+    val dtcList = dtcResult.orEmpty()
+    val selectedECU by viewModel.selectedECU.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val errorMessage by viewModel.errorMessage.collectAsState()
 
@@ -33,7 +35,13 @@ fun DTCScreen(
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
             title = { Text("Stergere Coduri Eroare") },
-            text = { Text("Sigur doriti sa stergeti toate codurile de eroare? Aceasta actiune nu poate fi anulata.") },
+            text = {
+                Text(
+                    "Sigur doriti sa stergeti toate codurile de eroare? Aceasta actiune nu poate fi anulata.\n\n" +
+                        "Atentie: comanda se transmite pe adresa de broadcast (7DF), deci se pot sterge " +
+                        "codurile din toate calculatoarele de pe magistrala de diagnoza, nu doar din cel selectat."
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     showClearDialog = false
@@ -53,7 +61,7 @@ fun DTCScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Coduri Eroare (DTC)") },
+                title = { Text("Coduri Eroare — ${selectedECU?.code ?: "ECM"}") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.Default.ArrowBack, "Inapoi")
@@ -82,23 +90,12 @@ fun DTCScreen(
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
-            errorMessage?.let { error ->
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-                ) {
-                    Text(
-                        error,
-                        modifier = Modifier.padding(12.dp),
-                        color = MaterialTheme.colorScheme.onErrorContainer
-                    )
-                }
+            errorMessage?.let {
+                ErrorCard(it, modifier = Modifier.padding(16.dp))
             }
 
-            if (!isLoading && dtcList.isEmpty()) {
-                // No DTCs
+            if (dtcResult?.isEmpty() == true) {
+                // The ECU answered and reported no faults
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -126,9 +123,9 @@ fun DTCScreen(
                         )
                     }
                 }
-            } else {
+            } else if (dtcList.isNotEmpty()) {
                 // DTC count header
-                if (dtcList.isNotEmpty()) {
+                run {
                     Text(
                         "${dtcList.size} cod(uri) de eroare gasite",
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -141,7 +138,7 @@ fun DTCScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(dtcList) { dtc ->
+                    items(dtcList, key = { it.rawBytes }) { dtc ->
                         DTCCard(dtc)
                     }
                 }
@@ -183,6 +180,11 @@ private fun DTCCard(dtc: DTCManager.DTC) {
                 Text(
                     text = dtc.description,
                     style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    text = "Tip defect: %02X  •  Status: %02X".format(dtc.failureType, dtc.statusByte),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
